@@ -29,6 +29,7 @@
     border-bottom: 1px solid var(--line); flex: none; }
   #dot { width: 9px; height: 9px; border-radius: 50%; background: #e0b341; flex: none; }
   #dot.off { background: #6b7280; }
+  #fps { color: var(--dim); font-size: 11px; flex: none; min-width: 42px; text-align: right; }
   #url { flex: 1; min-width: 0; background: #1b1f25; color: var(--txt); border: 1px solid var(--line);
     border-radius: 8px; padding: 7px 9px; font: inherit; font-size: 13px; }
   button { background: #262b33; color: var(--txt); border: 1px solid #3a414b; border-radius: 8px;
@@ -60,6 +61,7 @@
 
 <div id="addr">
   <span id="dot" class="off"></span>
+  <span id="fps" title="кадров в секунду">–</span>
   <input id="url" type="text" inputmode="url" autocapitalize="off" autocorrect="off"
     spellcheck="false" placeholder="адрес и Enter">
   <button class="warn" id="release" disabled>Отдать</button>
@@ -101,6 +103,7 @@
   var urlField = document.getElementById("url");
   var tabsBar = document.getElementById("tabs");
   var releaseBtn = document.getElementById("release");
+  var fpsLabel = document.getElementById("fps");
   var textField = document.getElementById("text");
   var note = document.getElementById("note");
 
@@ -109,6 +112,7 @@
   var current = "";            // current tab id
   var urls = {};               // tab id -> url, so the address bar does not flicker
   var busy = false, measuring = null;
+  var frames = 0, fpsAt = Date.now();
 
   function api(path, payload) {
     var sep = path.indexOf("?") < 0 ? "?" : "&";
@@ -126,6 +130,7 @@
     if (!on) {
       empty.textContent = why || "перехват не включён: вкладкой управляет агент";
       canvas.width = 1; canvas.height = 1;
+      fpsLabel.textContent = "–";
     }
   }
 
@@ -168,10 +173,21 @@
       if (f.vw) vw = f.vw;
       if (f.vh) vh = f.vh;
       if (f.url && document.activeElement !== urlField) urlField.value = f.url;
-      if (f.jpeg) draw(f.jpeg);
+      if (f.jpeg) {
+        draw(f.jpeg);
+        frames++;
+        var now = Date.now();
+        if (now - fpsAt >= 1000) {
+          fpsLabel.textContent = Math.round(frames * 1000 / (now - fpsAt)) + " fps";
+          frames = 0; fpsAt = now;
+        }
+      }
     }).catch(function () {}).then(function () {
       busy = false;
-      if (live) setTimeout(tick, 180);
+      // No fixed gap: the next request goes out as soon as this answer is drawn.
+      // The round trip paces the stream, and 20 ms is the floor that keeps a
+      // local server from being hammered.
+      if (live) setTimeout(tick, 20);
     });
   }
 

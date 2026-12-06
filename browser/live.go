@@ -78,6 +78,7 @@ func (b *Browser) HandoverTake(tabID string) (*Handover, error) {
 	if err := b.ensureScreen(); err != nil {
 		return nil, err
 	}
+	_ = t.wake()
 	snap, serr := t.Snapshot(SnapshotOptions{MaxLines: 200})
 	if serr != nil {
 		snap = ""
@@ -585,10 +586,14 @@ func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// A new tab starts with the desktop viewport: the next frame fixes it.
+	// A new tab starts with the desktop viewport and may be throttled: the next
+	// frame fixes both.
 	ms.vpMu.Lock()
 	ms.appliedW, ms.appliedH = 0, 0
 	ms.vpMu.Unlock()
+	if t := ms.b.Current(); t != nil {
+		_ = t.wake()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"tabs": ms.tabList()})
 }
@@ -622,6 +627,23 @@ func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// wake keeps a headless tab rendering. Chrome throttles a page it considers
+// hidden or inactive: a screenshot then blocks until it times out, and the
+// screen looks like it freezes every other frame. Focus emulation, an active
+// lifecycle and a bring-to-front are what make the tab behave like a tab
+// somebody is looking at.
+func (t *Tab) wake() error {
+	return t.run(func(ctx context.Context) error {
+		if err := emulation.SetFocusEmulationEnabled(true).Do(ctx); err != nil {
+			return err
+		}
+		if err := page.SetWebLifecycleState(page.SetWebLifecycleStateStateActive).Do(ctx); err != nil {
+			return err
+		}
+		return page.BringToFront().Do(ctx)
+	}, 10*time.Second)
+}
+
 // SetViewport makes the page the size of the screen: the site reflows as on a
 // phone instead of being shrunk into a thumbnail.
 func (t *Tab) SetViewport(width, height int) error {
@@ -646,6 +668,7 @@ func (t *Tab) FrameJPEG(quality int64) ([]byte, error) {
 		shot, err := page.CaptureScreenshot().
 			WithFormat(page.CaptureScreenshotFormatJpeg).
 			WithQuality(quality).
+			WithOptimizeForSpeed(true).
 			Do(ctx)
 		if err != nil {
 			return err

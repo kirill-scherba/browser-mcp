@@ -2,9 +2,21 @@
 
 ## Current version
 
-**v0.3.2** — six tools, one JavaScript scope over one Chromium, and a screen that
+**v0.3.3** — six tools, one JavaScript scope over one Chromium, and a screen that
 is a module of the installation: a person logs in on a phone and hands the tab
 back.
+
+## 0.3.3 — the screen does not freeze
+
+- [x] A headless tab Chrome considers hidden is throttled, and a screenshot then
+      blocks until it times out: every other frame took 15 s and the screen looked
+      frozen. `Emulation.setFocusEmulationEnabled`, an active web lifecycle state
+      and `Page.bringToFront` at handover and after a tab switch keep the renderer
+      awake
+- [x] Frames go out back to back (20 ms floor) instead of after a fixed 180 ms
+      pause; the encoder optimises for speed
+- [x] The screen shows the frame rate it actually gets, so "slow" is a number
+      and not an impression
 
 ## 0.3.2 — taps work on a phone
 
