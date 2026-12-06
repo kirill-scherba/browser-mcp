@@ -1,0 +1,260 @@
+// Copyright 2026 Kirill Scherba. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package browser
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	toolmcp "github.com/kirill-scherba/toolargs/mcp"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+)
+
+// Version is the server version, replaced at build time if needed.
+var Version = "0.1.0"
+
+// ExecArgs are the arguments of browser_exec.
+type ExecArgs struct {
+	Code string `arg:"code,required" desc:"JavaScript run in the persistent session; the value of its last expression is the answer"`
+	// TimeoutMs bounds the call. The default is the server timeout (60s).
+	TimeoutMs int `arg:"timeout_ms" desc:"Milliseconds to allow for this call (default: server timeout)"`
+}
+
+// ResetArgs are the arguments of js_reset; there are none.
+type ResetArgs struct{}
+
+// HelpArgs are the arguments of browser_help.
+type HelpArgs struct {
+	Topic string `arg:"topic" desc:"Section to print: tabs, navigation, looking, acting, waiting, result. Empty prints everything"`
+}
+
+// StatusArgs are the arguments of browser_status; there are none.
+type StatusArgs struct{}
+
+// RestartArgs are the arguments of browser_restart.
+type RestartArgs struct {
+	// FreshProfile starts with a clean profile, which is how a poisoned session
+	// is thrown away.
+	FreshProfile bool `arg:"fresh_profile" desc:"Also delete cookies and storage of the profile before starting"`
+}
+
+// TabInfo is one line of browser_status.
+type TabInfo struct {
+	ID    string `json:"id"`
+	URL   string `json:"url,omitempty"`
+	Title string `json:"title,omitempty"`
+}
+
+// Status is what browser_status answers.
+type Status struct {
+	Running        bool      `json:"running"`
+	Version        string    `json:"version"`
+	Chrome         string    `json:"chrome"`
+	Headless       bool      `json:"headless"`
+	Profile        string    `json:"profile"`
+	Downloads      string    `json:"downloads"`
+	UptimeSec      int64     `json:"uptime_sec,omitempty"`
+	DefaultTimeout string    `json:"default_timeout"`
+	Tabs           []TabInfo `json:"tabs"`
+	LastError      string    `json:"last_error,omitempty"`
+}
+
+// Tools returns the tool set of the server.
+func Tools(b *Browser, s *Session) []server.ServerTool {
+	return []server.ServerTool{
+		execTool(s),
+		helpTool(),
+		statusTool(b, s),
+		restartTool(b, s),
+		resetTool(s),
+	}
+}
+
+func execTool(s *Session) server.ServerTool {
+	tool := mcp.NewTool("browser_exec",
+		mcp.WithDescription("Run JavaScript against a real Chromium and return the value, the console output "+
+			"and any screenshots. The scope is kept between calls, so one call can find an element, click it, wait "+
+			"for the result and read the page, and the next call continues in the same tab. Read the API with "+
+			"browser_help, or from the browser://api resource."),
+		mcp.WithString("code", mcp.Required(),
+			mcp.Description("JavaScript in the persistent session. `t` is the current tab: "+
+				"t.goto(url), t.snapshot(), t.click({role:\"button\",name:\"Save\"}), t.fill(\"e7\",\"text\"), "+
+				"t.waitFor({text:\"Saved\"}), t.text(), t.shot()")),
+		mcp.WithNumber("timeout_ms", mcp.Description("Milliseconds to allow for this call (default: server timeout)")),
+	)
+
+	return toolmcp.Tool(tool, func(ctx context.Context, in ExecArgs) (*mcp.CallToolResult, error) {
+		timeout := time.Duration(in.TimeoutMs) * time.Millisecond
+		res := s.Exec(in.Code, timeout)
+		return execResult(res), nil
+	})
+}
+
+// execResult turns one exec into an MCP result: text plus images.
+func execResult(res ExecResult) *mcp.CallToolResult {
+	out := map[string]any{
+		"ok":          res.OK,
+		"duration_ms": res.Duration,
+	}
+	if res.Value != nil {
+		out["value"] = res.Value
+	}
+	if len(res.Logs) > 0 {
+		out["logs"] = res.Logs
+	}
+	if res.Error != "" {
+		out["error"] = res.Error
+	}
+	if res.Note != "" {
+		out["note"] = res.Note
+	}
+	if res.File != "" {
+		out["file"] = res.File
+		out["chars"] = res.Chars
+		out["hint"] = "the value is too large for an answer; read the file in slices"
+	}
+	if res.Tab != "" {
+		out["tab"] = res.Tab
+	}
+	if res.URL != "" {
+		out["url"] = res.URL
+	}
+	if res.Title != "" {
+		out["title"] = res.Title
+	}
+	if res.Snapshot != "" {
+		out["snapshot"] = res.Snapshot
+	}
+	if len(res.Images) > 0 {
+		names := make([]string, 0, len(res.Images))
+		for i, img := range res.Images {
+			names = append(names, fmt.Sprintf("shot %d: %d bytes %s", i+1, len(img.Data), img.MIME))
+		}
+		out["images"] = names
+	}
+
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return mcp.NewToolResultErrorf("Error: encode result: %v", err)
+	}
+	result := mcp.NewToolResultText(string(raw))
+	result.IsError = !res.OK
+	for _, img := range res.Images {
+		result.Content = append(result.Content,
+			mcp.NewImageContent(base64Encode(img.Data), img.MIME))
+	}
+	return result
+}
+
+func helpTool() server.ServerTool {
+	tool := mcp.NewTool("browser_help",
+		mcp.WithDescription("Print the scripting API of browser_exec: tabs, navigation, snapshots, selectors, "+
+			"actions, waiting, and the shape of the result. Read it once per session."),
+		mcp.WithString("topic", mcp.Description("Section: tabs, navigation, looking, acting, waiting, result")),
+	)
+	return toolmcp.Tool(tool, func(ctx context.Context, in HelpArgs) (string, error) {
+		if strings.TrimSpace(in.Topic) == "" {
+			return helpDoc, nil
+		}
+		section, ok := helpSection(in.Topic)
+		if !ok {
+			return "", fmt.Errorf("no such section %q: tabs, navigation, looking, acting, waiting, result", in.Topic)
+		}
+		return section, nil
+	})
+}
+
+// helpSection cuts one "## name" block out of the cheat sheet.
+func helpSection(topic string) (string, bool) {
+	want := strings.ToLower(strings.TrimSpace(topic))
+	parts := strings.Split(helpDoc, "\n## ")
+	for _, part := range parts {
+		head := part
+		if i := strings.IndexByte(head, '\n'); i >= 0 {
+			head = head[:i]
+		}
+		if strings.ToLower(strings.TrimSpace(head)) == want {
+			return "## " + part, true
+		}
+	}
+	return "", false
+}
+
+func statusTool(b *Browser, s *Session) server.ServerTool {
+	tool := mcp.NewTool("browser_status",
+		mcp.WithDescription("Report the browser: whether it runs, which binary, the profile, the tabs and the "+
+			"JavaScript scope. Use it when a call failed for a reason that looks like a broken session."),
+	)
+	return toolmcp.Tool(tool, func(ctx context.Context, in StatusArgs) (Status, error) {
+		st := Status{
+			Running:        b.Running(),
+			Version:        Version,
+			Chrome:         b.ChromePath(),
+			Headless:       b.Options().Headless,
+			Profile:        b.Options().ProfileDir,
+			Downloads:      b.Options().DownloadDir,
+			DefaultTimeout: b.Options().DefaultTimeout.String(),
+			Tabs:           []TabInfo{},
+		}
+		if st.Version == "" {
+			st.Version = "dev"
+		}
+		if b.Running() {
+			st.UptimeSec = int64(time.Since(b.StartedAt()).Seconds())
+			for _, t := range b.Tabs() {
+				st.Tabs = append(st.Tabs, TabInfo{ID: t.ID(), URL: t.CachedURL(), Title: t.CachedTitle()})
+			}
+		}
+		if err := b.LastError(); err != nil {
+			st.LastError = err.Error()
+		}
+		if product := b.Version(); product != "" {
+			st.Chrome = fmt.Sprintf("%s (%s)", st.Chrome, product)
+		}
+		return st, nil
+	})
+}
+
+func restartTool(b *Browser, s *Session) server.ServerTool {
+	tool := mcp.NewTool("browser_restart",
+		mcp.WithDescription("Restart Chromium and reset the JavaScript scope. Tabs are lost; the profile — "+
+			"cookies and logins — stays, unless fresh_profile is set."),
+		mcp.WithBoolean("fresh_profile", mcp.Description("Also throw the profile away: cookies, storage, logins")),
+	)
+	return toolmcp.Tool(tool, func(ctx context.Context, in RestartArgs) (map[string]any, error) {
+		b.Stop()
+		if in.FreshProfile {
+			if err := removeProfile(b.Options().ProfileDir); err != nil {
+				return nil, err
+			}
+		}
+		if err := b.Start(); err != nil {
+			return nil, err
+		}
+		s.Reset()
+		return map[string]any{"ok": true, "chrome": b.ChromePath(), "profile": b.Options().ProfileDir}, nil
+	})
+}
+
+func resetTool(s *Session) server.ServerTool {
+	tool := mcp.NewTool("js_reset",
+		mcp.WithDescription("Forget the JavaScript scope: variables and helper state go, the browser, its tabs "+
+			"and their refs stay. Use it when the scope is cluttered or a variable shadows a name."),
+	)
+	return toolmcp.Tool(tool, func(ctx context.Context, in ResetArgs) (map[string]any, error) {
+		s.Reset()
+		return map[string]any{"ok": true, "note": "javascript scope reset; tabs and refs kept"}, nil
+	})
+}
+
+// APIText is the cheat sheet, served as a resource as well as by browser_help.
+func APIText() string { return helpDoc }
+
+// APIDescription is the resource description.
+func APIDescription() string { return "browser_exec scripting API: tabs, navigation, snapshot, selectors, actions, waiting" }

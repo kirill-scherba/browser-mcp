@@ -1,0 +1,56 @@
+# Release: a tag builds the server for both platforms and attaches the archives to a GitHub release.
+#
+# Both builds are static and cross-compiled on Linux: the JavaScript engine (goja), CDP (chromedp) and
+# the arguments layer (toolargs) are pure Go, so no cgo, no MinGW and no dependency on a particular OS
+# runner. Chromium is not bundled: it is found on the target machine at run time.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            goos: linux
+            binary: browser-mcp
+          - platform: windows-amd64
+            goos: windows
+            binary: browser-mcp.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build and pack
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          go build -trimpath -ldflags "-s -w" -o "${{ matrix.binary }}" .
+          zip="browser-mcp_${tag}_${{ matrix.platform }}.zip"
+          zip -q "$zip" "${{ matrix.binary }}" LICENSE README.md
+          sha256sum "$zip" > "$zip.sha256"
+          cat "$zip.sha256"
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256

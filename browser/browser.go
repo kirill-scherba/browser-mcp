@@ -1,0 +1,550 @@
+// Copyright 2026 Kirill Scherba. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package browser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
+	"github.com/chromedp/chromedp"
+)
+
+// Options configures the Chromium instance the server owns.
+type Options struct {
+	// ChromePath is the browser binary. Empty means "find one".
+	ChromePath string
+	// Headless keeps the window off the screen. The server defaults to true:
+	// nobody watches the screen, and the whole point is that the client speaks
+	// over the protocol, not over the desktop.
+	Headless bool
+	// ProfileDir keeps cookies and logins between runs of the server.
+	ProfileDir string
+	// DownloadDir is where downloads land.
+	DownloadDir string
+	// WindowSize is the "--window-size" value, WIDTH,HEIGHT.
+	WindowSize string
+	// UserAgent overrides the user agent. Empty means: derive a normal Chrome
+	// user agent when headless, so sites do not see "HeadlessChrome".
+	UserAgent string
+	// DefaultTimeout bounds one browser operation.
+	DefaultTimeout time.Duration
+}
+
+// DefaultOptions returns the options the server uses when a flag is not given.
+// The directories follow the platform convention: a profile is configuration,
+// downloads are data.
+func DefaultOptions() Options {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		cfgDir = "."
+	}
+	base := filepath.Join(cfgDir, "browser-mcp")
+
+	dl := filepath.Join(base, "downloads")
+	if dataDir, err := os.UserCacheDir(); err == nil {
+		dl = filepath.Join(dataDir, "browser-mcp", "downloads")
+	}
+
+	return Options{
+		Headless:       true,
+		ProfileDir:     filepath.Join(base, "profile"),
+		DownloadDir:    dl,
+		WindowSize:     "1440,900",
+		DefaultTimeout: 60 * time.Second,
+	}
+}
+
+// Browser is one Chromium process and the tabs opened in it. It is a child of
+// the server process: it starts on first use and dies with the server, so there
+// is no second service to install, supervise or forget about.
+type Browser struct {
+	opts Options
+
+	mu       sync.Mutex
+	allocCtx context.Context
+	// base is the context every tab is a child of: chromedp hands the browser
+	// over through a started context, not through the allocator.
+	base   context.Context
+	cancel context.CancelFunc
+	tabs     map[string]*Tab
+	order    []string
+	current  string
+	seq      int
+	started  time.Time
+	version  string
+	chrome   string
+	br       *chromedp.Browser
+	lastErr  error
+}
+
+// New returns a browser that has not started yet.
+func New(opts Options) *Browser {
+	if opts.DefaultTimeout <= 0 {
+		opts.DefaultTimeout = 60 * time.Second
+	}
+	if opts.WindowSize == "" {
+		opts.WindowSize = "1440,900"
+	}
+	return &Browser{opts: opts, tabs: map[string]*Tab{}}
+}
+
+// Options returns the configuration in force.
+func (b *Browser) Options() Options { return b.opts }
+
+// Running reports whether the process is up.
+func (b *Browser) Running() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cancel != nil
+}
+
+// Start launches Chromium if it is not running yet and opens the first tab.
+// It is idempotent: a second call while running does nothing.
+func (b *Browser) Start() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.startLocked()
+}
+
+func (b *Browser) startLocked() error {
+	if b.cancel != nil {
+		return nil
+	}
+
+	chromePath, err := resolveChrome(b.opts.ChromePath)
+	if err != nil {
+		b.lastErr = err
+		return err
+	}
+	if err := os.MkdirAll(b.opts.ProfileDir, 0o700); err != nil {
+		return fmt.Errorf("profile dir: %w", err)
+	}
+	if err := os.MkdirAll(b.opts.DownloadDir, 0o700); err != nil {
+		return fmt.Errorf("download dir: %w", err)
+	}
+	// A hard kill (crash, reboot, SIGKILL) leaves the singleton files behind and
+	// Chromium then refuses to start on the same profile. The profile belongs to
+	// this server alone, so their presence means the previous run did not exit.
+	cleanStaleLocks(b.opts.ProfileDir)
+
+	opts := append([]chromedp.ExecAllocatorOption{},
+		chromedp.DefaultExecAllocatorOptions[:]...,
+	)
+	opts = append(opts,
+		chromedp.ExecPath(chromePath),
+		chromedp.Flag("headless", b.opts.Headless),
+		chromedp.Flag("disable-gpu", true),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+		chromedp.Flag("window-size", b.opts.WindowSize),
+		chromedp.UserDataDir(b.opts.ProfileDir),
+	)
+
+	root := context.Background()
+	allocCtx, cancel := chromedp.NewExecAllocator(root, opts...)
+	b.allocCtx = allocCtx
+	b.cancel = cancel
+	b.chrome = chromePath
+	b.started = time.Now()
+	b.version = ""
+
+	t := b.newTabLocked("about:blank")
+	if t == nil {
+		b.stopLocked()
+		err := fmt.Errorf("chromium did not open a tab: %v", b.lastErr)
+		return err
+	}
+	b.tabs = map[string]*Tab{t.id: t}
+	b.order = []string{t.id}
+	b.current = t.id
+
+	if err := b.setDownloadBehaviorLocked(t); err != nil {
+		b.lastErr = err
+	}
+	return nil
+}
+
+// Stop closes Chromium and forgets every tab. The profile on disk stays, so
+// logins survive a restart of the server.
+func (b *Browser) Stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stopLocked()
+}
+
+func (b *Browser) stopLocked() {
+	if b.cancel == nil {
+		return
+	}
+	for _, t := range b.tabs {
+		t.close()
+	}
+	b.tabs = map[string]*Tab{}
+	b.order = nil
+	b.current = ""
+	b.base = nil
+
+	var proc *os.Process
+	if b.br != nil {
+		proc = b.br.Process()
+		b.br = nil
+	}
+	b.cancel()
+	b.cancel = nil
+	b.allocCtx = nil
+
+	// Wait for the process to let go of the profile: an immediate restart, or a
+	// test that removes the directory, would otherwise fight with a dying
+	// browser.
+	if proc != nil {
+		done := make(chan struct{})
+		go func() {
+			_, _ = proc.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		// Lstat, not Stat: SingletonLock is a symlink to name-pid, and Stat
+		// follows it into nothing.
+		if _, err := os.Lstat(filepath.Join(b.opts.ProfileDir, "SingletonLock")); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cleanStaleLocks(b.opts.ProfileDir)
+}
+
+// Restart stops and starts the process again. It is the answer to a hung
+// renderer, a crash, or a profile that a site has poisoned.
+func (b *Browser) Restart() error {
+	b.Stop()
+	return b.Start()
+}
+
+// Version is the browser product string, e.g. "Chromium/156.0.8078.79".
+func (b *Browser) Version() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.version
+}
+
+// ChromePath is the binary in use.
+func (b *Browser) ChromePath() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.chrome
+}
+
+// StartedAt is when the process came up.
+func (b *Browser) StartedAt() time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.started
+}
+
+// LastError is the last start failure, kept for browser_status.
+func (b *Browser) LastError() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastErr
+}
+
+// Tabs lists the open tabs in creation order.
+func (b *Browser) Tabs() []*Tab {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*Tab, 0, len(b.order))
+	for _, id := range b.order {
+		if t, ok := b.tabs[id]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Current returns the tab that operations use when none is named.
+func (b *Browser) Current() *Tab {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tabs[b.current]
+}
+
+// Tab returns a tab by name, or nil.
+func (b *Browser) Tab(id string) *Tab {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tabs[id]
+}
+
+// NewTab opens a tab and makes it current.
+func (b *Browser) NewTab(url string) (*Tab, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		if err := b.startLocked(); err != nil {
+			return nil, err
+		}
+	}
+	t := b.newTabLocked(url)
+	if t == nil {
+		return nil, fmt.Errorf("cannot open a tab: %v", b.lastErr)
+	}
+	b.tabs[t.id] = t
+	b.order = append(b.order, t.id)
+	b.current = t.id
+	return t, nil
+}
+
+// CloseTab closes one tab and moves the current tab back to its neighbours.
+func (b *Browser) CloseTab(id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t, ok := b.tabs[id]
+	if !ok {
+		return fmt.Errorf("no such tab: %s", id)
+	}
+	if b.base == t.ctx {
+		// Every other tab is a child of this context: replace the anchor before
+		// it goes, or the whole browser goes with it.
+		if repl := b.newTabLocked("about:blank"); repl != nil {
+			b.tabs[repl.id] = repl
+			b.order = append(b.order, repl.id)
+			b.base = repl.ctx
+		}
+	}
+	t.close()
+	delete(b.tabs, id)
+	for i, s := range b.order {
+		if s == id {
+			b.order = append(b.order[:i], b.order[i+1:]...)
+			break
+		}
+	}
+	if b.current == id {
+		b.current = ""
+		if len(b.order) > 0 {
+			b.current = b.order[len(b.order)-1]
+		}
+	}
+	return nil
+}
+
+// SelectTab makes a tab current.
+func (b *Browser) SelectTab(id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.tabs[id]; !ok {
+		return fmt.Errorf("no such tab: %s", id)
+	}
+	b.current = id
+	return nil
+}
+
+// newTabLocked creates a tab context and waits until Chromium gives it a target
+// id, which is the moment the tab really exists.
+func (b *Browser) newTabLocked(url string) *Tab {
+	if b.allocCtx == nil {
+		return nil
+	}
+	parent := b.allocCtx
+	if b.base != nil {
+		parent = b.base
+	}
+	ctx, cancel := chromedp.NewContext(parent)
+	t := &Tab{
+		b:      b,
+		ctx:    ctx,
+		cancel: cancel,
+		refs:   map[string]cdp.BackendNodeID{},
+		url:    url,
+	}
+
+	err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		c := chromedp.FromContext(ctx)
+		if c == nil || c.Target == nil {
+			return errors.New("no target")
+		}
+		t.target = c.Target.TargetID
+		return nil
+	}))
+	if err != nil {
+		b.lastErr = err
+		cancel()
+		return nil
+	}
+
+	if b.base == nil {
+		b.base = ctx
+		if c := chromedp.FromContext(ctx); c != nil {
+			b.br = c.Browser
+		}
+	}
+	b.seq++
+	t.id = fmt.Sprintf("t%d", b.seq)
+	t.attachConsole()
+
+	if b.opts.Headless && b.opts.UserAgent == "" {
+		_ = b.setUserAgentLocked(t)
+	}
+	if url != "" && url != "about:blank" {
+		if err := t.Navigate(url); err != nil {
+			b.lastErr = err
+		}
+	}
+	return t
+}
+
+// setUserAgentLocked hides the "HeadlessChrome" marker: several sites refuse
+// their normal pages when they see it, hh.ru among them.
+func (b *Browser) setUserAgentLocked(t *Tab) error {
+	if b.version == "" {
+		var product string
+		err := chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+			_, prod, _, _, _, err := browser.GetVersion().Do(ctx)
+			if err != nil {
+				return err
+			}
+			product = prod
+			return nil
+		}))
+		if err != nil {
+			return err
+		}
+		b.version = product
+	}
+	ua := b.opts.UserAgent
+	if ua == "" {
+		ua = desktopUserAgent(b.version)
+	}
+	return chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		return emulation.SetUserAgentOverride(ua).Do(ctx)
+	}))
+}
+
+// desktopUserAgent turns "Chromium/156.0.8078.79" into the user agent a normal
+// Chrome of that version sends on this platform.
+func desktopUserAgent(product string) string {
+	ver := product
+	if _, after, ok := strings.Cut(product, "/"); ok {
+		ver = after
+	}
+	var platform string
+	switch runtime.GOOS {
+	case "windows":
+		platform = "Windows NT 10.0; Win64; x64"
+	case "darwin":
+		platform = "Macintosh; Intel Mac OS X 10_15_7"
+	default:
+		platform = "X11; Linux x86_64"
+	}
+	return fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s Safari/537.36",
+		platform, ver)
+}
+
+func (b *Browser) setDownloadBehaviorLocked(t *Tab) error {
+	return chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		return browser.SetDownloadBehavior(browser.SetDownloadBehaviorBehaviorAllow).
+			WithDownloadPath(b.opts.DownloadDir).
+			WithEventsEnabled(true).
+			Do(ctx)
+	}))
+}
+
+// applyUserAgent sends the current user agent to a freshly opened tab.
+func (b *Browser) applyUserAgent(t *Tab) {
+	b.mu.Lock()
+	headless, ua := b.opts.Headless, b.opts.UserAgent
+	b.mu.Unlock()
+	if !headless && ua == "" {
+		return
+	}
+	if ua == "" {
+		ua = desktopUserAgent(b.Version())
+	}
+	_ = chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		return emulation.SetUserAgentOverride(ua).Do(ctx)
+	}))
+}
+
+func (b *Browser) downloadDir() string { return b.opts.DownloadDir }
+
+// cleanStaleLocks removes the Chromium single-instance files left by a process
+// that did not exit. Only the profile owned by this server is ever touched.
+func cleanStaleLocks(dir string) {
+	for _, name := range []string{"SingletonLock", "SingletonSocket", "SingletonCookie"} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+}
+
+// resolveChrome finds a Chromium-based browser to drive.
+func resolveChrome(given string) (string, error) {
+	if given != "" {
+		if _, err := os.Stat(given); err != nil {
+			return "", fmt.Errorf("chrome binary %q: %w", given, err)
+		}
+		return given, nil
+	}
+	if env := os.Getenv("BROWSER_MCP_CHROME"); env != "" {
+		return resolveChrome(env)
+	}
+
+	var names []string
+	var dirs []string
+	switch runtime.GOOS {
+	case "windows":
+		names = []string{"chrome.exe", "msedge.exe", "chromium.exe"}
+		for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+			if d := os.Getenv(env); d != "" {
+				dirs = append(dirs,
+					filepath.Join(d, "Google", "Chrome", "Application"),
+					filepath.Join(d, "Microsoft", "Edge", "Application"),
+					filepath.Join(d, "Chromium", "Application"))
+			}
+		}
+	case "darwin":
+		names = []string{"Chromium", "Google Chrome", "Microsoft Edge"}
+		for _, n := range names {
+			p := filepath.Join("/Applications", n+".app", "Contents", "MacOS", n)
+			if _, err := os.Stat(p); err == nil {
+				return p, nil
+			}
+		}
+		return "", errors.New("no Chromium-based browser found in /Applications")
+	default:
+		names = []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "chrome"}
+	}
+
+	for _, n := range names {
+		if p, err := exec.LookPath(n); err == nil {
+			return p, nil
+		}
+	}
+	for _, d := range dirs {
+		for _, n := range names {
+			p := filepath.Join(d, n)
+			if _, err := os.Stat(p); err == nil {
+				return p, nil
+			}
+		}
+	}
+	return "", errors.New("no Chromium-based browser found: install Chromium, or set --chrome / BROWSER_MCP_CHROME")
+}

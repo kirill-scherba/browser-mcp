@@ -1,0 +1,64 @@
+# Status — browser-mcp
+
+## Current version
+
+**v0.1.0** — five tools, one JavaScript scope over one Chromium, M1 of the plan.
+
+## Phase 1 (M1) — done
+
+- [x] Chromium as a child of the server: lazy start, clean stop, stale lock cleanup
+- [x] Own profile, downloads, window size, user agent override while headless
+- [x] Tabs: list, open, select, close, anchor rebase when the first tab closes
+- [x] Navigation: goto, back, forward, reload, url, title
+- [x] Accessibility snapshot with refs, `within`, `max_lines`, `interactive`
+- [x] Selectors: ref, css, xpath, role+name, text, label, placeholder, testid,
+      index, exact, and Playwright-style `css=`/`text=` prefixes
+- [x] Actions: click, dblclick, clickAt, hover, drag, fill, type, press, scroll,
+      select, check
+- [x] Reads: text, attr, value, html, count, exists, visible, eval, console
+- [x] Waits: css, text, role+name, url, ref, gone, attached, with timeout
+- [x] Screenshots: viewport, full page, one element; returned as image content
+- [x] Failed selector answers with a fresh snapshot
+- [x] Persistent JS scope: `var` survives, `let` documented as one-shot,
+      top-level `return` accepted, `js_reset` throws the scope away
+- [x] Timeout per call via `Runtime.Interrupt`; big values spill to a file
+- [x] `toolargs` for arguments, `browser://api` resource, `browser_help`
+- [x] Unit tests (no browser) and integration tests (one Chromium per test, ~8 s)
+- [x] Verified on hh.ru: banner dismissed, search filled, Enter, results counted,
+      no headless detection
+
+## Phase 2 (M2) — next
+
+- [ ] Frames: list, switch, act inside an iframe
+- [ ] Downloads: wait-for-download, read the file list, open a downloaded document
+- [ ] File upload: set files on an `<input type=file>` through `DOM.setFileInputFiles`
+- [ ] Dialogs: `alert`/`confirm`/`prompt` handling (`Page.javascriptDialogOpening`)
+- [ ] Network: wait for a response by URL pattern, read the JSON a page fetched
+- [ ] `t.assert*` helpers with readable failures for e2e scripts
+- [ ] Selector caching: reuse a resolved ref while the document is unchanged
+- [ ] Snapshot diff between calls, so a script can say "what changed"
+
+## Phase 3 (M3) — human in the loop
+
+- [ ] Headful takeover: `--headless=false` on a machine with a display
+- [ ] `handover(true)`: `browser_exec` refuses while a person drives the tab
+- [ ] Live view: `Page.startScreencast` into a small page with input forwarding
+      (the only sane option on a machine without X, e.g. this one)
+
+## Known issues
+
+- **Chromium must be installed.** The server answers with a clear error and
+  `browser_status` shows the reason, but nothing installs it. On Windows Edge
+  covers this out of the box.
+- **The JS scope does not survive a restart of the server.** Tabs and variables
+  die; the profile (cookies, logins) survives. Accepted by design.
+- **`let`/`const` at the top level are one-shot** in a persistent scope: a second
+  declaration is a syntax error. Documented in the cheat sheet; `var` is the way.
+- **An op that blocks in the browser blocks the interrupt**, because the
+  interrupt only lands when JS runs again. Each browser operation has its own
+  context timeout, so the worst case is `-timeout`, not forever.
+- **Selector-based element search runs in the page's main world**, so a page that
+  redefines `querySelector` could break it. Not observed; a known trade-off.
+- **No profile isolation per task.** One server instance, one profile: two agents
+  driving the same instance share cookies. A second instance needs
+  `--profile` and `--http` on another port.

@@ -1,0 +1,5 @@
+/browser-mcp
+/browser-mcp.exe
+
+# Test binaries
+*.test

@@ -1,0 +1,121 @@
+# browser_exec — the scripting API
+
+One call runs a whole script against a real Chromium. The JavaScript scope is
+kept between calls: variables, tab handles and the page itself stay where the
+previous call left them. The value of the last expression is the answer.
+
+Rules that save a call:
+
+- `var` survives to the next call. `let`/`const` do not: at the top level they
+  are declared once and a second declaration is an error.
+- `return` at the top level works, but the code is then run as a function and
+  nothing it declares survives.
+- Refs (`e12`) come from `snapshot()`. They live until the page navigates; after
+  that, take a fresh snapshot.
+- A failed selector answers with a fresh snapshot, so read it instead of
+  retrying blind.
+
+## Tabs
+
+```js
+t                       // the current tab, bound at the start of every call
+tab()                   // the current tab as a handle
+tab("t2")               // that tab, made current
+tab("https://x.y")      // a new tab with the url
+tab({url: "https://x.y"})
+tabs()                  // [{id, url, title, current}]
+t = tab("t2")           // switch, and keep the handle
+t.close()
+```
+
+## Navigation
+
+```js
+t.goto("https://hh.ru")   // -> {url, title}, waits for load
+t.back(); t.forward(); t.reload()
+t.url(); t.title()
+```
+
+## Looking
+
+```js
+t.snapshot()                            // accessibility tree with refs
+t.snapshot({max_lines: 150})            // shorter
+t.snapshot({within: "e5"})              // one subtree
+t.snapshot({interactive: true})         // only things to act on
+t.text()                                // visible text of the page
+t.text("css=table")                     // of one element
+t.html("e3"); t.attr("e3", "href"); t.value("e7")
+t.count("css=tr"); t.exists("e9"); t.visible("e9")
+t.eval("document.querySelectorAll('a').length")   // JSON-able result
+t.console()                             // console output of the page
+t.shot()                                // viewport, returned as an image
+t.shot({full: true})                    // whole page
+t.shot({target: "e3"})                  // one element
+```
+
+## Acting
+
+A selector is a ref, a CSS string, or an object:
+
+```js
+t.click("e12")
+t.click("css=button.submit")
+t.click({role: "button", name: "Откликнуться"})     // substring by default
+t.click({text: "Отправить", exact: true})
+t.click({label: "Имя"}); t.click({placeholder: "Поиск"})
+t.click({testid: "submit"}); t.click({xpath: "//a[2]"})
+t.click({role: "link", name: "Next", index: 1})     // the second match
+t.clickAt(120, 340)                                 // a point, not an element
+```
+
+```js
+t.dblclick("e12"); t.hover("e12"); t.drag("e3", "e9")
+t.fill("e7", "Baron")            // focus, replace, -> {value}
+t.type("e7", "Baron", {delay_ms: 40})   // real keystrokes
+t.press("Enter"); t.press("Tab"); t.press("Control+a")
+t.scroll(600)                    // by pixels
+t.scroll("e20")                  // that element into view
+t.select("e4", "spb"); t.select("e4", ["a", "b"])
+t.check("e5", true)              // -> {checked}
+t.clipboard("text"); t.clipboard()   // write / read
+```
+
+Clicks go through the browser input pipeline at real coordinates: controls that
+ignore `element.click()` — and sites that look for trusted events — behave as
+they do for a person. When a click is intercepted by an overlay, the error says
+so; then aim with `clickAt`.
+
+## Waiting
+
+```js
+t.waitFor({css: "#result"})                 // visible, default 20s
+t.waitFor({role: "button", name: "Готово"}, 30000)
+t.waitFor({text: "Отклик отправлен"})
+t.waitFor({url: "/vacancy/"})               // url contains
+t.waitFor({css: ".spinner", gone: true})    // disappeared
+t.waitFor("css=#done")                      // string shorthand
+t.sleep(500)                                // only when nothing else fits
+```
+
+## Answer
+
+```js
+t.goto(url);
+const rows = t.count("css=tr");
+({rows: rows, title: t.title()})     // last expression -> value
+```
+
+`console.log(...)` from the script, and `console` output of the page, come back
+under `logs`. Images come back as image content of the result.
+
+## Result
+
+```json
+{"ok": true, "value": ..., "logs": [], "duration_ms": 812, "tab": "t1",
+ "url": "...", "title": "..."}
+```
+
+On a failure `ok` is false and `error` says why; a failed selector also brings
+`snapshot`. A value larger than 20 000 characters is written to a file and
+`file` points at it.

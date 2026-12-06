@@ -1,0 +1,21 @@
+{
+  "name": "browser-mcp",
+  "title": {
+    "ru": "Браузер",
+    "en": "Browser"
+  },
+  "description": {
+    "ru": "Один Chromium и один вызов browser_exec: перейти, войти, нажать, заполнить, дождаться и прочитать. Сессия и вкладки живут между вызовами.",
+    "en": "One Chromium and one browser_exec call: navigate, log in, click, fill, wait and read. Session and tabs live between calls."
+  },
+  "category": "web",
+  "install": "binary",
+  "command": [
+    "browser-mcp"
+  ],
+  "entries": {
+    "linux-amd64": "browser-mcp",
+    "windows-amd64": "browser-mcp.exe"
+  },
+  "docs": "https://github.com/kirill-scherba/browser-mcp#install-in-anytext"
+}
