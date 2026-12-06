@@ -32,6 +32,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Vet and unit test
+        run: |
+          go vet ./...
+          go test ./...
+
       - name: Build and pack
         shell: bash
         env:
@@ -41,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
-          go build -trimpath -ldflags "-s -w" -o "${{ matrix.binary }}" .
+          go build -trimpath -ldflags "-s -w" -o "${{ matrix.binary }}" ./cmd/browser-mcp
           zip="browser-mcp_${tag}_${{ matrix.platform }}.zip"
           zip -q "$zip" "${{ matrix.binary }}" LICENSE README.md
           sha256sum "$zip" > "$zip.sha256"
