@@ -5,27 +5,36 @@
 package browser
 
 import (
-	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
-// liveToken extracts the token from the URL a handover hands out.
-func liveToken(t *testing.T, liveURL string) (base, token string) {
+// screenToken reads the token the screen was started with.
+func screenToken(t *testing.T, b *Browser) (base, token string) {
 	t.Helper()
-	u, err := url.Parse(liveURL)
-	if err != nil {
-		t.Fatalf("live url: %v", err)
+	if b.screen == nil {
+		t.Fatal("the screen is not running")
 	}
-	return u.Scheme + "://" + u.Host, u.Query().Get("t")
+	_, token, ok := b.screen.current()
+	if !ok {
+		t.Fatalf("the screen has no handover (url %s)", b.ScreenURL())
+	}
+	u, err := url.Parse(b.ScreenURL())
+	if err != nil {
+		t.Fatalf("screen url: %v", err)
+	}
+	return u.Scheme + "://" + u.Host, token
 }
 
 // TestHandoverStopsTheAgent is the contract of the feature: while a person
@@ -43,7 +52,7 @@ func TestHandoverStopsTheAgent(t *testing.T) {
 		t.Fatalf("handover take: %v", err)
 	}
 	if h.LiveURL == "" {
-		t.Fatal("handover must hand out a live url")
+		t.Fatal("handover must hand out the screen address")
 	}
 	if !strings.Contains(h.Snapshot, `button "Press me"`) {
 		t.Fatalf("handover must bring the page the agent left, got:\n%s", h.Snapshot)
@@ -82,14 +91,12 @@ func TestHandoverStopsTheAgent(t *testing.T) {
 	}
 }
 
-// TestLiveInputReachesThePage drives the handover the way a person does: the
-// live page posts a click and a keystroke, and the site's field receives them.
-func TestLiveInputReachesThePage(t *testing.T) {
+// TestScreenInputReachesThePage drives the handover the way a person does: the
+// screen posts text and a keystroke, and the site's field receives them.
+func TestScreenInputReachesThePage(t *testing.T) {
 	s := newTestSession(t)
 	srv := newTestServer(t)
 
-	// Put the caret in the field before handing over, then type through the live
-	// view: this is exactly the login path, without any password in the chat.
 	if res := s.Exec(`
 		t.goto("`+srv.URL+`");
 		t.click({label: "Name"});
@@ -98,15 +105,14 @@ func TestLiveInputReachesThePage(t *testing.T) {
 		t.Fatalf("setup: %s", res.Error)
 	}
 
-	h, err := s.b.HandoverTake("current")
-	if err != nil {
+	if _, err := s.b.HandoverTake("current"); err != nil {
 		t.Fatalf("handover: %v", err)
 	}
-	base, token := liveToken(t, h.LiveURL)
+	base, token := screenToken(t, s.b)
 
 	post := func(payload map[string]any) int {
 		body, _ := json.Marshal(payload)
-		resp, err := http.Post(base+"/input?t="+token, "application/json", strings.NewReader(string(body)))
+		resp, err := http.Post(base+"/api/input?t="+token, "application/json", strings.NewReader(string(body)))
 		if err != nil {
 			t.Fatalf("post input: %v", err)
 		}
@@ -136,60 +142,119 @@ func TestLiveInputReachesThePage(t *testing.T) {
 	}
 }
 
-// TestLiveViewAuthorization checks that the token is the only way in.
-func TestLiveViewAuthorization(t *testing.T) {
+// TestScreenFrameAndAuthorization checks the screen's own endpoints: a frame
+// arrives, and the token is the only way in.
+func TestScreenFrameAndAuthorization(t *testing.T) {
 	s := newTestSession(t)
 	srv := newTestServer(t)
 	if res := s.Exec(`t.goto("`+srv.URL+`")`, 40*time.Second); !res.OK {
 		t.Fatalf("goto: %s", res.Error)
 	}
-	h, err := s.b.HandoverTake("current")
-	if err != nil {
+	if _, err := s.b.HandoverTake("current"); err != nil {
 		t.Fatalf("handover: %v", err)
 	}
-	base, token := liveToken(t, h.LiveURL)
+	base, token := screenToken(t, s.b)
 
-	if code := getStatus(t, base+"/live?t="+token); code != http.StatusOK {
-		t.Fatalf("live page with token = %d, want 200", code)
+	if code := getStatus(t, base+"/ui?t="+token); code != http.StatusOK {
+		t.Fatalf("screen page = %d, want 200", code)
 	}
-	if code := getStatus(t, base+"/live?t=wrong"); code != http.StatusNotFound {
-		t.Fatalf("live page with a bad token = %d, want 404", code)
+	if code := getStatus(t, base+"/api/state?t="+token); code != http.StatusOK {
+		t.Fatalf("state = %d, want 200", code)
 	}
-	if code := getStatus(t, base+"/live"); code != http.StatusNotFound {
-		t.Fatalf("live page without a token = %d, want 404", code)
+	if code := getStatus(t, base+"/api/frame?t=wrong"); code != http.StatusConflict {
+		t.Fatalf("frame with a bad token = %d, want 409", code)
 	}
 
-	// The stream needs the same token and must actually produce frames.
-	resp, err := http.Get(base + "/frames?t=" + token)
+	resp, err := http.Get(base + "/api/frame?t=" + token)
 	if err != nil {
-		t.Fatalf("frames: %v", err)
+		t.Fatalf("frame: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("frames = %d, want 200", resp.StatusCode)
+		t.Fatalf("frame = %d, want 200", resp.StatusCode)
 	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 1<<20), 4<<20)
-	deadline := time.After(15 * time.Second)
-	got := make(chan bool, 1)
-	go func() {
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "data: ") && strings.Contains(line, "jpeg") {
-				got <- true
-				return
-			}
-		}
-		got <- false
-	}()
-	select {
-	case ok := <-got:
-		if !ok {
-			t.Fatal("the stream ended without a frame")
-		}
-	case <-deadline:
-		t.Fatal("no frame arrived in 15s")
+	var frame struct {
+		JPEG string `json:"jpeg"`
+		VW   int    `json:"vw"`
+		VH   int    `json:"vh"`
 	}
+	if err := json.NewDecoder(resp.Body).Decode(&frame); err != nil {
+		t.Fatalf("frame json: %v", err)
+	}
+	if frame.VW <= 0 || frame.VH <= 0 {
+		t.Fatalf("viewport = %dx%d", frame.VW, frame.VH)
+	}
+	data, err := base64.StdEncoding.DecodeString(frame.JPEG)
+	if err != nil {
+		t.Fatalf("jpeg: %v", err)
+	}
+	if len(data) < 3 || data[0] != 0xff || data[1] != 0xd8 {
+		t.Fatalf("frame is not a JPEG: % x", data[:min(4, len(data))])
+	}
+}
+
+// TestModulePageUsesTheInstallationPrefix checks that the screen resolves its
+// addresses against the path the installation proxies, which is what makes it
+// work behind the relay on a phone.
+func TestModulePageUsesTheInstallationPrefix(t *testing.T) {
+	s := newTestSession(t)
+	srv := newTestServer(t)
+	if res := s.Exec(`t.goto("`+srv.URL+`")`, 40*time.Second); !res.OK {
+		t.Fatalf("goto: %s", res.Error)
+	}
+	if _, err := s.b.HandoverTake("current"); err != nil {
+		t.Fatalf("handover: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/ui", nil)
+	req.Header.Set("X-AnyText-Prefix", "/s/abc/api/module/browser")
+	rec := httptest.NewRecorder()
+	s.b.screen.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `<base href="/s/abc/api/module/browser/">`) {
+		t.Fatalf("the page does not use the installation prefix:\n%s", body[:min(400, len(body))])
+	}
+	if strings.Contains(body, "{{PREFIX}}") || strings.Contains(body, "{{TOKEN}}") {
+		t.Fatal("placeholders were not substituted")
+	}
+}
+
+// TestModuleMountsMCP is the point of module mode: one process serves the screen
+// and the tools, and the installation registers /mcp as a remote server.
+func TestModuleMountsMCP(t *testing.T) {
+	s := newTestSession(t)
+	ms := NewModuleServer(s.b, "127.0.0.1:0")
+
+	ms.MountMCP(server.NewStreamableHTTPServer(newMCPServer(s.b, s, "test")))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	ms.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initialize = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "browser-mcp") {
+		t.Fatalf("initialize answer: %s", rec.Body.String())
+	}
+}
+
+func getStatus(t *testing.T, u string) int {
+	t.Helper()
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatalf("GET %s: %v", u, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
 }
 
 // decodeResult reads the JSON a tool answered with.
@@ -204,15 +269,4 @@ func decodeResult(t *testing.T, res *mcp.CallToolResult, out any) {
 		}
 	}
 	t.Fatalf("no text content in %+v", res.Content)
-}
-
-func getStatus(t *testing.T, u string) int {
-	t.Helper()
-	resp, err := http.Get(u)
-	if err != nil {
-		t.Fatalf("GET %s: %v", u, err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode
 }

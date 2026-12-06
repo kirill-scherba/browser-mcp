@@ -101,7 +101,7 @@ type Browser struct {
 	// handoverMu guards the tab a person drives, and the live view that shows it.
 	handoverMu sync.Mutex
 	handover   *Handover
-	live       *liveServer
+	screen     *ModuleServer
 	lastErr    error
 }
 

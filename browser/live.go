@@ -7,21 +7,20 @@ package browser
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
-	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
-	"github.com/chromedp/chromedp"
 )
 
 // Handover is the state of a tab a person is driving. While it is on, the agent
@@ -33,15 +32,15 @@ type Handover struct {
 	Since time.Time `json:"since"`
 	URL   string    `json:"url,omitempty"`
 	Title string    `json:"title,omitempty"`
-	// LiveURL is where a person watches and drives the tab. It carries a token
-	// that is rotated for every handover, so a stale link stops working.
+	// LiveURL is the module screen on loopback. A person reaches it through the
+	// installation (the Browser window), not by opening this address directly.
 	LiveURL string `json:"live_url,omitempty"`
 	// Snapshot is the page as the agent last saw it, so it knows what it was
 	// doing when it stopped.
 	Snapshot string `json:"snapshot,omitempty"`
 }
 
-// Modifier bits as the live page reports them; CDP uses the same values.
+// Modifier bits as the screen reports them; CDP uses the same values.
 const (
 	modAlt   = 1
 	modCtrl  = 2
@@ -49,7 +48,7 @@ const (
 	modShift = 8
 )
 
-// liveInput is one event the live page forwards.
+// liveInput is one event the screen forwards.
 type liveInput struct {
 	Type       string  `json:"type"` // mouse, wheel, key, text
 	Kind       string  `json:"kind,omitempty"`
@@ -66,8 +65,8 @@ type liveInput struct {
 	Text       string  `json:"text,omitempty"`
 }
 
-// HandoverTake stops the agent and gives a person the tab. It returns the live
-// URL, the state of the page and a snapshot of where the agent stopped.
+// HandoverTake stops the agent and gives a person the tab. It returns the module
+// screen, the state of the page and a snapshot of where the agent stopped.
 func (b *Browser) HandoverTake(tabID string) (*Handover, error) {
 	t, err := b.tabByID(tabID)
 	if err != nil {
@@ -76,12 +75,7 @@ func (b *Browser) HandoverTake(tabID string) (*Handover, error) {
 	b.handoverMu.Lock()
 	defer b.handoverMu.Unlock()
 
-	token, err := randomToken()
-	if err != nil {
-		return nil, err
-	}
-	url, err := b.startLive(token)
-	if err != nil {
+	if err := b.ensureScreen(); err != nil {
 		return nil, err
 	}
 	snap, serr := t.Snapshot(SnapshotOptions{MaxLines: 200})
@@ -94,10 +88,10 @@ func (b *Browser) HandoverTake(tabID string) (*Handover, error) {
 		Since:    time.Now(),
 		URL:      t.URL(),
 		Title:    t.Title(),
-		LiveURL:  url,
+		LiveURL:  b.screen.url(),
 		Snapshot: snap,
 	}
-	b.live.setTab(t)
+	b.screen.setTab(t)
 	return b.handover, nil
 }
 
@@ -111,8 +105,11 @@ func (b *Browser) HandoverRelease() (string, error) {
 	}
 	tabID := b.handover.TabID
 	b.handover = nil
-	if b.live != nil {
-		b.live.setTab(nil)
+	if b.screen != nil {
+		// The page was reflowed to the phone; the agent continues from the
+		// desktop layout, and the snapshot describes what it will actually see.
+		b.screen.ClearViewport()
+		b.screen.setTab(nil)
 	}
 
 	t, err := b.tabByID(tabID)
@@ -137,15 +134,6 @@ func (b *Browser) HandoverInfo() *Handover {
 	return &cp
 }
 
-// handoverTab is the tab a person drives, or nil.
-func (b *Browser) handoverTab() *Tab {
-	h := b.HandoverInfo()
-	if h == nil {
-		return nil
-	}
-	return b.Tab(h.TabID)
-}
-
 func (b *Browser) tabByID(id string) (*Tab, error) {
 	if !b.Running() {
 		if err := b.Start(); err != nil {
@@ -165,195 +153,282 @@ func (b *Browser) tabByID(id string) (*Tab, error) {
 	return t, nil
 }
 
-// startLive brings the live view up once and returns its URL with the token.
-func (b *Browser) startLive(token string) (string, error) {
-	if b.live == nil {
-		live, err := newLiveServer(b)
-		if err != nil {
-			return "", err
-		}
-		b.live = live
+// ensureScreen brings the module screen up once and returns it.
+func (b *Browser) ensureScreen() error {
+	if b.screen != nil {
+		return nil
 	}
-	b.live.setToken(token)
-	return fmt.Sprintf("http://%s/live?t=%s", b.live.addr(), token), nil
-}
-
-func randomToken() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
-}
-
-// liveServer serves the page a person uses to see and drive a tab: frames over
-// server-sent events, input over POST. No websocket, no extra dependency, and
-// nothing but loopback unless the operator says otherwise.
-type liveServer struct {
-	b       *Browser
-	address string
-	srv     *http.Server
-	hub     *frameHub
-
-	mu    sync.Mutex
-	token string
-	tab   *Tab
-	cast  *screencast
-}
-
-func newLiveServer(b *Browser) (*liveServer, error) {
 	addr := b.opts.LiveAddr
 	if addr == "" {
-		return nil, fmt.Errorf("the live view is disabled (--live-addr is empty)")
+		return fmt.Errorf("the module screen is disabled (--live-addr is empty)")
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("live view: %w", err)
+		return fmt.Errorf("screen: %w", err)
 	}
-	ls := &liveServer{b: b, address: ln.Addr().String(), hub: newFrameHub()}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/live", ls.handleLive)
-	mux.HandleFunc("/frames", ls.handleFrames)
-	mux.HandleFunc("/input", ls.handleInput)
-	mux.HandleFunc("/release", ls.handleRelease)
-	ls.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = ls.srv.Serve(ln) }()
-	return ls, nil
+	b.screen = NewModuleServer(b, ln.Addr().String())
+	go func() { _ = b.screen.Serve(ln) }()
+	return nil
 }
 
-func (ls *liveServer) addr() string { return ls.address }
-
-func (ls *liveServer) setToken(token string) {
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
-	ls.token = token
+// UseScreen binds the screen to a known address and serves it. The module mode
+// of the binary calls it at start, because the installation needs the address
+// to be fixed: it is written in the module registry.
+func (b *Browser) UseScreen(addr string) (*ModuleServer, error) {
+	b.handoverMu.Lock()
+	defer b.handoverMu.Unlock()
+	if b.screen != nil {
+		return b.screen, nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("screen: %w", err)
+	}
+	b.screen = NewModuleServer(b, ln.Addr().String())
+	go func() { _ = b.screen.Serve(ln) }()
+	return b.screen, nil
 }
 
-func (ls *liveServer) setTab(t *Tab) {
-	ls.mu.Lock()
-	prev := ls.cast
-	ls.tab = t
-	ls.cast = nil
-	ls.mu.Unlock()
-	if prev != nil {
-		prev.stop()
+// ScreenURL is the loopback address of the module screen, or "" when it is not
+// running. A person does not open it: the installation proxies it to the client.
+func (b *Browser) ScreenURL() string {
+	b.handoverMu.Lock()
+	defer b.handoverMu.Unlock()
+	if b.screen == nil {
+		return ""
+	}
+	return b.screen.url()
+}
+
+// ModuleServer serves the screen a person uses to see and drive a tab, and the
+// module's own API. It is a module process of AnyText: the installation proxies
+// /api/module/<id>/ here, so the screen works in the client on a phone exactly
+// like on the machine, with no port forwarding anywhere.
+type ModuleServer struct {
+	b    *Browser
+	addr string
+
+	mu     sync.Mutex
+	token  string
+	srv    *http.Server
+	mux    *http.ServeMux
+	mcpSrv http.Handler
+
+	// The screen measures itself and asks the page to be that size, so the
+	// phone shows the site reflowed as on a phone, not a desktop window shrunk
+	// to a thumbnail.
+	vpMu     sync.Mutex
+	wantW    int
+	wantH    int
+	appliedW int
+	appliedH int
+	vw, vh   int
+	vpAt     time.Time
+}
+
+// NewModuleServer builds the screen server without starting it.
+func NewModuleServer(b *Browser, addr string) *ModuleServer {
+	ms := &ModuleServer{b: b, addr: addr, mux: http.NewServeMux()}
+	ms.routes()
+	return ms
+}
+
+func (ms *ModuleServer) url() string { return "http://" + ms.addr + "/ui" }
+
+// ClearViewport restores the desktop size after a handover.
+func (ms *ModuleServer) ClearViewport() {
+	ms.vpMu.Lock()
+	ms.appliedW, ms.appliedH = 0, 0
+	ms.wantW, ms.wantH = 0, 0
+	ms.vw, ms.vh = 0, 0
+	ms.vpMu.Unlock()
+	if t := ms.b.Current(); t != nil {
+		_ = t.ClearViewport()
 	}
 }
 
-// currentTab returns the tab being driven and the token, if a handover is on.
-func (ls *liveServer) currentTab() (*Tab, string, bool) {
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
-	if ls.tab == nil || ls.token == "" {
+// Serve serves HTTP on the listener until it is closed.
+func (ms *ModuleServer) Serve(ln net.Listener) error {
+	ms.mu.Lock()
+	ms.srv = &http.Server{Handler: ms.mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := ms.srv
+	ms.mu.Unlock()
+	return srv.Serve(ln)
+}
+
+// Handler exposes the routes for tests and for an installation that mounts a
+// module by itself.
+func (ms *ModuleServer) Handler() http.Handler { return ms.mux }
+
+// MountMCP wires the MCP server to the module's /mcp endpoint.
+func (ms *ModuleServer) MountMCP(h http.Handler) {
+	ms.mu.Lock()
+	ms.mcpSrv = h
+	ms.mu.Unlock()
+}
+
+func (ms *ModuleServer) routes() {
+	ms.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": Version})
+	})
+	ms.mux.HandleFunc("GET /{$}", ms.page)
+	ms.mux.HandleFunc("GET /ui", ms.page)
+	ms.mux.HandleFunc("GET /ui/{$}", ms.page)
+	ms.mux.HandleFunc("GET /api/state", ms.state)
+	ms.mux.HandleFunc("GET /api/frame", ms.frame)
+	ms.mux.HandleFunc("POST /api/input", ms.handleInput)
+	ms.mux.HandleFunc("POST /api/release", ms.handleRelease)
+	ms.mux.HandleFunc("GET /api/tabs", ms.handleTabs)
+	ms.mux.HandleFunc("POST /api/tabs", ms.handleTabs)
+	ms.mux.HandleFunc("POST /api/navigate", ms.handleNavigate)
+	ms.mux.HandleFunc("POST /api/viewport", ms.handleViewport)
+	ms.mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		ms.mu.Lock()
+		h := ms.mcpSrv
+		ms.mu.Unlock()
+		if h == nil {
+			http.Error(w, "mcp is not mounted", http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func (ms *ModuleServer) setTab(t *Tab) {
+	ms.mu.Lock()
+	token, err := randomToken()
+	if err == nil {
+		ms.token = token
+	}
+	ms.mu.Unlock()
+}
+
+// current is the tab the person drives: whatever tab is current in the browser,
+// so the tab strip works and a new tab can be opened from the screen.
+func (ms *ModuleServer) current() (*Tab, string, bool) {
+	ms.mu.Lock()
+	token := ms.token
+	ms.mu.Unlock()
+	if token == "" || ms.b.HandoverInfo() == nil {
 		return nil, "", false
 	}
-	return ls.tab, ls.token, true
+	t := ms.b.Current()
+	if t == nil {
+		return nil, "", false
+	}
+	return t, token, true
 }
 
-func (ls *liveServer) authorized(r *http.Request) bool {
-	_, token, ok := ls.currentTab()
+// authorized accepts the token in a query parameter or in a header: the screen
+// sends it both ways, and a bare GET from the installation still works.
+func (ms *ModuleServer) authorized(r *http.Request) bool {
+	_, token, ok := ms.current()
 	if !ok {
 		return false
 	}
 	got := r.URL.Query().Get("t")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+	if got == "" {
+		got = r.Header.Get("X-Browser-Token")
+	}
+	return got == token
 }
 
-func (ls *liveServer) handleLive(w http.ResponseWriter, r *http.Request) {
-	if !ls.authorized(r) {
-		http.NotFound(w, r)
-		return
+// page renders the screen. The prefix is the module's public path inside the
+// installation; every relative address resolves against it.
+func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
+	prefix := strings.TrimRight(r.Header.Get("X-AnyText-Prefix"), "/")
+	if prefix == "" {
+		// Opened directly, not through the installation: resolve relative
+		// addresses against the page's own directory, so /ui and / both work.
+		prefix = strings.TrimSuffix(strings.TrimSuffix(r.URL.Path, "/ui"), "/")
 	}
+	_, token, on := ms.current()
+	tab := ""
+	url := ""
+	if on {
+		if t, _, ok := ms.current(); ok {
+			tab, url = t.ID(), t.CachedURL()
+		}
+	}
+	body := strings.NewReplacer(
+		"{{PREFIX}}", html.EscapeString(prefix),
+		"{{TOKEN}}", html.EscapeString(token),
+		"{{TAB}}", html.EscapeString(tab),
+		"{{URL}}", html.EscapeString(url),
+		"{{VERSION}}", html.EscapeString(Version),
+	).Replace(modulePage)
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	tab, _, _ := ls.currentTab()
-	page := strings.NewReplacer(
-		"{{TAB}}", html.EscapeString(tab.ID()),
-		"{{URL}}", html.EscapeString(tab.URL()),
-	).Replace(livePage)
-	_, _ = io.WriteString(w, page)
+	_, _ = w.Write([]byte(body))
 }
 
-func (ls *liveServer) handleFrames(w http.ResponseWriter, r *http.Request) {
-	if !ls.authorized(r) {
-		http.NotFound(w, r)
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming is not supported", http.StatusInternalServerError)
-		return
-	}
-
-	tab, _, _ := ls.currentTab()
-	cast, err := ls.screencastFor(tab)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
+func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	ch, cancel := ls.hub.subscribe()
-	defer cancel()
-	cast.attach()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			cast.detach()
-			return
-		case <-cast.done:
-			cast.detach()
-			return
-		case frame := <-ch:
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", frame); err != nil {
-				cast.detach()
-				return
-			}
-			flusher.Flush()
-		}
-	}
-}
-
-func (ls *liveServer) screencastFor(t *Tab) (*screencast, error) {
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
-	if ls.cast != nil {
-		return ls.cast, nil
-	}
-	if ls.tab == nil {
-		return nil, fmt.Errorf("no handover is in progress")
-	}
-	cast, err := newScreencast(t, ls.hub)
-	if err != nil {
-		return nil, err
-	}
-	ls.cast = cast
-	return cast, nil
-}
-
-func (ls *liveServer) handleInput(w http.ResponseWriter, r *http.Request) {
-	if !ls.authorized(r) {
-		http.NotFound(w, r)
+	h := ms.b.HandoverInfo()
+	if h == nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"handover": false})
 		return
 	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST is required", http.StatusMethodNotAllowed)
+	tab, _, _ := ms.current()
+	ms.applyViewport(tab)
+	vw, vh := ms.viewport(tab)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"handover": true,
+		"tab":      h.TabID,
+		"url":      h.URL,
+		"title":    h.Title,
+		"since":    h.Since.Format(time.RFC3339),
+		"vw":       vw,
+		"vh":       vh,
+		"tabs":     ms.tabList(),
+	})
+}
+
+func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
 		return
 	}
-	tab, _, _ := ls.currentTab()
+	tab, _, _ := ms.current()
 	if tab == nil {
-		http.Error(w, "handover is off", http.StatusConflict)
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	ms.applyViewport(tab)
+	shot, err := tab.FrameJPEG(60)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	vw, vh := ms.viewport(tab)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"jpeg": base64.StdEncoding.EncodeToString(shot),
+		"vw":   vw,
+		"vh":   vh,
+		"url":  tab.CachedURL(),
+		"w":    vw,
+		"h":    vh,
+	})
+}
+
+func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	tab, _, _ := ms.current()
+	if tab == nil {
+		http.Error(w, "no handover", http.StatusConflict)
 		return
 	}
 	var ev liveInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&ev); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&ev); err != nil {
 		http.Error(w, "bad event: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -364,25 +439,217 @@ func (ls *liveServer) handleInput(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (ls *liveServer) handleRelease(w http.ResponseWriter, r *http.Request) {
-	if !ls.authorized(r) {
-		http.NotFound(w, r)
+func (ms *ModuleServer) handleRelease(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
 		return
 	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST is required", http.StatusMethodNotAllowed)
-		return
-	}
-	if _, err := ls.b.HandoverRelease(); err != nil {
+	if _, err := ms.b.HandoverRelease(); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// applyInput sends one event from the live page into the page being driven.
-// Coordinates arrive in CSS pixels: the live page converts them from image
-// pixels, so scaling stays a display concern.
+// viewport returns the page size in CSS pixels, cached briefly: it is needed for
+// every frame and changes almost never.
+func (ms *ModuleServer) viewport(t *Tab) (int, int) {
+	ms.vpMu.Lock()
+	defer ms.vpMu.Unlock()
+	if t != nil && time.Since(ms.vpAt) < 2*time.Second && ms.vw > 0 {
+		return ms.vw, ms.vh
+	}
+	if t == nil {
+		return ms.vw, ms.vh
+	}
+	var size []float64
+	if err := t.Evaluate("[window.innerWidth, window.innerHeight]", &size); err == nil && len(size) == 2 {
+		ms.vw, ms.vh = int(size[0]), int(size[1])
+		ms.vpAt = time.Now()
+	}
+	return ms.vw, ms.vh
+}
+
+// handleViewport remembers the size the screen was measured at.
+func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	var in struct {
+		W int `json:"w"`
+		H int `json:"h"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if in.W < 320 || in.H < 320 || in.W > 4000 || in.H > 4000 {
+		http.Error(w, "size out of range", http.StatusBadRequest)
+		return
+	}
+	ms.vpMu.Lock()
+	ms.wantW, ms.wantH = in.W, in.H
+	ms.vpMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// applyViewport makes the page as wide as the screen when the two disagree.
+func (ms *ModuleServer) applyViewport(t *Tab) {
+	if t == nil {
+		return
+	}
+	ms.vpMu.Lock()
+	w, h := ms.wantW, ms.wantH
+	done := w == ms.appliedW && h == ms.appliedH
+	ms.vpMu.Unlock()
+	if w <= 0 || h <= 0 || done {
+		return
+	}
+	if err := t.SetViewport(w, h); err != nil {
+		return
+	}
+	ms.vpMu.Lock()
+	ms.appliedW, ms.appliedH = w, h
+	ms.vw, ms.vh = w, h
+	ms.vpAt = time.Now()
+	ms.vpMu.Unlock()
+}
+
+// tabList is the strip at the top of the screen.
+func (ms *ModuleServer) tabList() []map[string]any {
+	cur := ms.b.Current()
+	out := []map[string]any{}
+	for _, t := range ms.b.Tabs() {
+		item := map[string]any{"id": t.ID(), "url": t.CachedURL(), "title": t.CachedTitle()}
+		if cur != nil && cur.ID() == t.ID() {
+			item["current"] = true
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// handleTabs opens, selects and closes tabs from the screen.
+func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"tabs": ms.tabList()})
+		return
+	}
+	var in struct {
+		Action string `json:"action"`
+		ID     string `json:"id"`
+		URL    string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var err error
+	switch in.Action {
+	case "open":
+		_, err = ms.b.NewTab(in.URL)
+	case "select":
+		err = ms.b.SelectTab(in.ID)
+	case "close":
+		err = ms.b.CloseTab(in.ID)
+	default:
+		err = fmt.Errorf("unknown action %q", in.Action)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// A new tab starts with the desktop viewport: the next frame fixes it.
+	ms.vpMu.Lock()
+	ms.appliedW, ms.appliedH = 0, 0
+	ms.vpMu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"tabs": ms.tabList()})
+}
+
+// handleNavigate goes to an address typed in the screen's address bar.
+func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	tab, _, _ := ms.current()
+	if tab == nil {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	url := strings.TrimSpace(in.URL)
+	if !strings.Contains(url, "://") {
+		url = "https://" + url
+	}
+	if _, err := tab.Navigate(url); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// SetViewport makes the page the size of the screen: the site reflows as on a
+// phone instead of being shrunk into a thumbnail.
+func (t *Tab) SetViewport(width, height int) error {
+	return t.run(func(ctx context.Context) error {
+		return emulation.SetDeviceMetricsOverride(int64(width), int64(height), 1, false).Do(ctx)
+	}, 20*time.Second)
+}
+
+// ClearViewport returns the page to its desktop size.
+func (t *Tab) ClearViewport() error {
+	return t.run(func(ctx context.Context) error {
+		return emulation.ClearDeviceMetricsOverride().Do(ctx)
+	}, 20*time.Second)
+}
+
+// FrameJPEG captures the viewport as a JPEG. A screenshot per frame is cheaper
+// to reason about than a screencast: no session, no acknowledgement, no stale
+// last frame, and it goes through any proxy that can pass a JSON response.
+func (t *Tab) FrameJPEG(quality int64) ([]byte, error) {
+	var buf []byte
+	err := t.run(func(ctx context.Context) error {
+		shot, err := page.CaptureScreenshot().
+			WithFormat(page.CaptureScreenshotFormatJpeg).
+			WithQuality(quality).
+			Do(ctx)
+		if err != nil {
+			return err
+		}
+		buf = shot
+		return nil
+	}, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func randomToken() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// applyInput sends one event from the screen into the page being driven.
+// Coordinates arrive in CSS pixels: the screen converts them from image pixels,
+// so scaling stays a display concern.
 func (t *Tab) applyInput(ev liveInput) error {
 	switch ev.Type {
 	case "mouse":
@@ -453,138 +720,4 @@ func (t *Tab) applyInput(ev liveInput) error {
 		}, 10*time.Second)
 	}
 	return fmt.Errorf("unknown input type %q", ev.Type)
-}
-
-// frameHub fan-outs screencast frames to the live view clients and keeps the
-// last one, so a client that connects later draws something at once.
-type frameHub struct {
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
-	last []byte
-}
-
-func newFrameHub() *frameHub {
-	return &frameHub{subs: map[chan []byte]struct{}{}}
-}
-
-func (h *frameHub) subscribe() (chan []byte, func()) {
-	ch := make(chan []byte, 8)
-	h.mu.Lock()
-	h.subs[ch] = struct{}{}
-	last := h.last
-	h.mu.Unlock()
-	if last != nil {
-		select {
-		case ch <- last:
-		default:
-		}
-	}
-	return ch, func() {
-		h.mu.Lock()
-		if _, ok := h.subs[ch]; ok {
-			delete(h.subs, ch)
-			close(ch)
-		}
-		h.mu.Unlock()
-	}
-}
-
-func (h *frameHub) publish(frame []byte) {
-	h.mu.Lock()
-	h.last = frame
-	for ch := range h.subs {
-		select {
-		case ch <- frame:
-		default: // a slow viewer skips a frame instead of stalling the browser
-		}
-	}
-	h.mu.Unlock()
-}
-
-// screencast pumps JPEG frames of one tab into the hub and acknowledges each
-// frame: the browser stops sending until a frame is acknowledged.
-type screencast struct {
-	tab  *Tab
-	hub  *frameHub
-	acks chan int64
-	done chan struct{}
-
-	mu        sync.Mutex
-	clients   int
-	startOnce sync.Once
-	stopOnce  sync.Once
-}
-
-func newScreencast(t *Tab, hub *frameHub) (*screencast, error) {
-	cs := &screencast{tab: t, hub: hub, acks: make(chan int64, 16), done: make(chan struct{})}
-
-	chromedp.ListenTarget(t.ctx, func(ev any) {
-		frame, ok := ev.(*page.EventScreencastFrame)
-		if !ok {
-			return
-		}
-		payload, err := json.Marshal(map[string]any{
-			"jpeg": frame.Data,
-			"vw":   int(frame.Metadata.DeviceWidth),
-			"vh":   int(frame.Metadata.DeviceHeight),
-		})
-		if err == nil {
-			cs.hub.publish(payload)
-		}
-		select {
-		case cs.acks <- frame.SessionID:
-		default:
-		}
-	})
-
-	go func() {
-		for {
-			select {
-			case <-cs.done:
-				return
-			case id := <-cs.acks:
-				_ = chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-					return page.ScreencastFrameAck(id).Do(ctx)
-				}))
-			}
-		}
-	}()
-
-	if err := chromedp.Run(t.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		return page.StartScreencast().
-			WithFormat(page.ScreencastFormatJpeg).
-			WithQuality(70).
-			WithMaxWidth(1280).
-			WithMaxHeight(900).
-			WithEveryNthFrame(1).
-			Do(ctx)
-	})); err != nil {
-		return nil, fmt.Errorf("screencast: %w", err)
-	}
-	return cs, nil
-}
-
-func (cs *screencast) attach() {
-	cs.mu.Lock()
-	cs.clients++
-	cs.mu.Unlock()
-}
-
-func (cs *screencast) detach() {
-	cs.mu.Lock()
-	cs.clients--
-	n := cs.clients
-	cs.mu.Unlock()
-	if n <= 0 {
-		cs.stop()
-	}
-}
-
-func (cs *screencast) stop() {
-	cs.stopOnce.Do(func() {
-		close(cs.done)
-		_ = chromedp.Run(cs.tab.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-			return page.StopScreencast().Do(ctx)
-		}))
-	})
 }

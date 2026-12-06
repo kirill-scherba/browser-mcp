@@ -20,6 +20,9 @@ type Config struct {
 	Options Options
 	// HTTPAddr switches from stdio to Streamable HTTP, e.g. "127.0.0.1:7790".
 	HTTPAddr string
+	// ModuleAddr runs the binary as an AnyText module: the screen for a person
+	// and the MCP endpoint on one address, which the installation proxies.
+	ModuleAddr string
 	// Version is reported to the client.
 	Version string
 }
@@ -38,16 +41,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer b.Stop()
 
 	s := NewSession(b)
-
-	srv := server.NewMCPServer("browser-mcp", version,
-		server.WithToolCapabilities(true),
-		server.WithResourceCapabilities(true, false),
-		server.WithRecovery(),
-	)
-
-	for _, tool := range Tools(b, s) {
-		srv.AddTool(tool.Tool, tool.Handler)
-	}
+	srv := newMCPServer(b, s, version)
 
 	srv.AddResource(
 		mcp.NewResource("browser://api", "browser_exec scripting API",
@@ -64,6 +58,24 @@ func Run(ctx context.Context, cfg Config) error {
 		},
 	)
 
+	if cfg.ModuleAddr != "" {
+		// Module mode: one process answers the screen, its API and MCP. The
+		// installation proxies /api/module/browser/ here and registers /mcp as a
+		// remote server, so nothing is started twice.
+		ms, err := b.UseScreen(cfg.ModuleAddr)
+		if err != nil {
+			return err
+		}
+		ms.MountMCP(server.NewStreamableHTTPServer(srv))
+		log.Printf("browser-mcp %s: module on %s (screen %s, mcp %s/mcp), headless %v, profile %q",
+			version, ms.url(), ms.url(), ms.url(), cfg.Options.Headless, cfg.Options.ProfileDir)
+		select {
+		case <-ctx.Done():
+			b.Stop()
+			return nil
+		}
+	}
+
 	if cfg.HTTPAddr != "" {
 		log.Printf("browser-mcp %s: streamable http on %s, chrome %q, headless %v, profile %q",
 			version, cfg.HTTPAddr, b.ChromePath(), cfg.Options.Headless, cfg.Options.ProfileDir)
@@ -72,6 +84,37 @@ func Run(ctx context.Context, cfg Config) error {
 
 	log.Printf("browser-mcp %s: stdio, headless %v, profile %q", version, cfg.Options.Headless, cfg.Options.ProfileDir)
 	return server.ServeStdio(srv)
+}
+
+// newMCPServer builds the server with its tools and its resource. It is separate
+// from Run so module mode and tests can mount the same server themselves.
+func newMCPServer(b *Browser, s *Session, version string) *server.MCPServer {
+	if version == "" {
+		version = Version
+	}
+	srv := server.NewMCPServer("browser-mcp", version,
+		server.WithToolCapabilities(true),
+		server.WithResourceCapabilities(true, false),
+		server.WithRecovery(),
+	)
+	for _, tool := range Tools(b, s) {
+		srv.AddTool(tool.Tool, tool.Handler)
+	}
+	srv.AddResource(
+		mcp.NewResource("browser://api", "browser_exec scripting API",
+			mcp.WithMIMEType("text/markdown"),
+			mcp.WithResourceDescription(APIDescription())),
+		func(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{
+				mcp.TextResourceContents{
+					URI:      "browser://api",
+					MIMEType: "text/markdown",
+					Text:     helpDoc,
+				},
+			}, nil
+		},
+	)
+	return srv
 }
 
 func base64Encode(data []byte) string {

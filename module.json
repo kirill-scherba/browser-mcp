@@ -1,0 +1,20 @@
+{
+  "id": "browser",
+  "names": {
+    "ru": "Браузер",
+    "en": "Browser"
+  },
+  "description": {
+    "ru": "Живая вкладка Chromium: человек открывает окно, видит ту же страницу, входит и отдаёт управление агенту",
+    "en": "A live Chromium tab: a person opens the window, sees the same page, logs in and hands control back to the agent"
+  },
+  "category": "tools",
+  "binary": "browser-mcp",
+  "addr": "127.0.0.1:7890",
+  "args": ["-addr", "127.0.0.1:7890"],
+  "ui": "ui",
+  "mcp": "/mcp",
+  "auto_start": true,
+  "strip": true,
+  "platforms": ["linux-amd64", "windows-amd64"]
+}

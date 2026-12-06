@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the server version, replaced at build time if needed.
-var Version = "0.2.0"
+var Version = "0.3.1"
 
 // ExecArgs are the arguments of browser_exec.
 type ExecArgs struct {
@@ -165,9 +165,10 @@ func handoverTool(b *Browser) server.ServerTool {
 	tool := mcp.NewTool("browser_handover",
 		mcp.WithDescription("Hand the tab to a person, or take it back. Use it when a page wants a "+
 			"login, a password, a one-time code or a consent the agent must not know. With take=true the "+
-			"agent loses the tab (scripts, snapshots and screenshots are refused), the answer carries the "+
-			"live_url to open and the snapshot of where the agent stopped. With take=false the answer "+
-			"carries a fresh snapshot of the page the person left — read it and continue."),
+			"agent loses the tab (scripts, snapshots and screenshots are refused) and the answer carries "+
+			"the screen address and the snapshot of where the agent stopped; the person drives the tab "+
+			"in the Browser window of the client. With take=false the answer carries a fresh snapshot of "+
+			"the page the person left — read it and continue."),
 		mcp.WithBoolean("take", mcp.Required(),
 			mcp.Description("true: stop the agent and open the live view; false: take the tab back")),
 		mcp.WithString("tab", mcp.Description("Tab to hand over (default: the current one)")),
@@ -183,8 +184,10 @@ func handoverTool(b *Browser) server.ServerTool {
 				"ok":       true,
 				"handover": h,
 				"snapshot": h.Snapshot,
-				"hint": "open live_url, log in there and hand the tab back; " +
-					"the password never reaches the chat and is not logged",
+				"hint": "a person opens the Browser window of AnyText (the module screen), " +
+					"logs in there and presses «Отдать»; the password never reaches the chat " +
+					"and is not logged. live_url is the screen on loopback — the installation " +
+					"proxies it to the client, so it is not meant to be opened directly",
 			}), nil
 		}
 		snap, err := b.HandoverRelease()

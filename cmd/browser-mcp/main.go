@@ -34,6 +34,7 @@ func main() {
 	liveAddr := flag.String("live-addr", def.LiveAddr,
 		"where the live view listens while a person drives a tab (empty disables it)")
 	httpAddr := flag.String("http", "", "serve Streamable HTTP on this address instead of stdio, e.g. 127.0.0.1:7790")
+	moduleAddr := flag.String("addr", "", "run as an AnyText module on this address: screen, API and MCP in one process")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 
 	flag.Usage = func() {
@@ -70,11 +71,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := browser.Run(ctx, browser.Config{
-		Options:  opts,
-		HTTPAddr: *httpAddr,
-		Version:  browser.Version,
-	}); err != nil {
+	cfg := browser.Config{
+		Options:    opts,
+		HTTPAddr:   *httpAddr,
+		ModuleAddr: *moduleAddr,
+		Version:    browser.Version,
+	}
+	if cfg.ModuleAddr != "" {
+		// The module registry passes the address; the screen must use it, not a
+		// random port, or the installation would proxy into nothing.
+		opts.LiveAddr = cfg.ModuleAddr
+		cfg.Options = opts
+	}
+	if err := browser.Run(ctx, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "browser-mcp: %v\n", err)
 		os.Exit(1)
 	}
