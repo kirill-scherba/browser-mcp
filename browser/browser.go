@@ -41,6 +41,10 @@ type Options struct {
 	UserAgent string
 	// DefaultTimeout bounds one browser operation.
 	DefaultTimeout time.Duration
+	// LiveAddr is where the live view listens when a tab is handed to a
+	// person. Empty disables the live view. Loopback by default: the page can
+	// drive a logged-in browser, so exposing it is a decision, not a default.
+	LiveAddr string
 	// ReadyTimeout bounds the wait for a navigation to reach a usable
 	// document. Exceeding it is a note, not a failure: a page that streams or
 	// long-polls never finishes loading, and the script knows better what it
@@ -70,6 +74,7 @@ func DefaultOptions() Options {
 		WindowSize:     "1440,900",
 		DefaultTimeout: 60 * time.Second,
 		ReadyTimeout:   15 * time.Second,
+		LiveAddr:       "127.0.0.1:0",
 	}
 }
 
@@ -83,17 +88,21 @@ type Browser struct {
 	allocCtx context.Context
 	// base is the context every tab is a child of: chromedp hands the browser
 	// over through a started context, not through the allocator.
-	base   context.Context
-	cancel context.CancelFunc
-	tabs     map[string]*Tab
-	order    []string
-	current  string
-	seq      int
-	started  time.Time
-	version  string
-	chrome   string
-	br       *chromedp.Browser
-	lastErr  error
+	base    context.Context
+	cancel  context.CancelFunc
+	tabs    map[string]*Tab
+	order   []string
+	current string
+	seq     int
+	started time.Time
+	version string
+	chrome  string
+	br      *chromedp.Browser
+	// handoverMu guards the tab a person drives, and the live view that shows it.
+	handoverMu sync.Mutex
+	handover   *Handover
+	live       *liveServer
+	lastErr    error
 }
 
 // New returns a browser that has not started yet.

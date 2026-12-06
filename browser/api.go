@@ -22,6 +22,9 @@ func (s *Session) call(op, tabID string, raw json.RawMessage) (any, error) {
 		tabID = "current"
 	}
 	if op != "tabs" && op != "newTab" && op != "selectTab" && op != "closeTab" && op != "downloads" {
+		if h := s.b.HandoverInfo(); h != nil {
+			return nil, fmt.Errorf("%s", handoverRefusal(h))
+		}
 		t, err := s.tabOf(tabID)
 		if err != nil {
 			return nil, err

@@ -38,10 +38,39 @@ with a real profile can reach.
 | Tool | What it does |
 |---|---|
 | `browser_exec` | runs JavaScript in the persistent scope; returns value, console, images |
+| `browser_handover` | stops the agent and hands the tab to a person, or takes it back |
 | `browser_help` | prints the API cheat sheet (also the `browser://api` resource) |
 | `browser_status` | running or not, binary, profile, tabs, timeout |
 | `browser_restart` | restart Chromium, optionally with a fresh profile |
 | `js_reset` | forget the JavaScript scope; tabs and refs stay |
+
+## Login: handing the tab to a person
+
+A password, a one-time code, a consent — the agent must not know any of them, and
+asking for them in chat is not a design. So the tab changes hands:
+
+```js
+browser_handover({take: true})    // -> live_url, the page the agent left, a snapshot
+browser_handover({take: false})   // -> a fresh snapshot of the page after the login
+```
+
+While the handover is on, `browser_exec`, snapshots and screenshots are refused —
+the agent has no eyes and no hands on that tab. The person opens `live_url` in a
+browser, sees the tab as a live stream, clicks and types in it, and presses
+«Отдать управление». The password goes straight into the page: it is not in the
+chat, not in a log, and not in any file the agent can read.
+
+The live view is served by the MCP server itself, not by a second process: frames
+over server-sent events (`Page.startScreencast`), input over POST
+(`Input.dispatch*`). It listens on loopback with a token that is rotated for every
+handover; to see it from another machine, forward the port over ssh:
+
+```
+ssh -L 7799:127.0.0.1:7799 user@host
+```
+
+`-live-addr` sets the address (`127.0.0.1:0` is a free loopback port; empty
+disables the live view).
 
 ## Quick start
 
@@ -113,6 +142,7 @@ the next step is obvious instead of blind.
 -user-agent string    user agent (default: a normal Chrome user agent when headless)
 -timeout duration     timeout of one browser operation (default 1m0s)
 -ready-timeout dur    how long a navigation waits for the page to be readable (default 15s)
+-live-addr string     where the live view listens during a handover (default 127.0.0.1:0)
 -http string          serve Streamable HTTP on this address instead of stdio
 -version              print the version
 ```

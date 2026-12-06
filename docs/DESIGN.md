@@ -110,6 +110,47 @@ guess; it needs to see.
   `browser_restart {fresh_profile: true}` deletes it, which is the cure for a
   session a site has poisoned.
 
+## Handover: a person drives the tab
+
+A password must not pass through the agent, so the tab changes hands. The state
+machine is small and the refusal is the contract:
+
+```
+browser_handover{take:true}   -> handover{tab, live_url, snapshot}, agent refused
+   ... the person clicks and types in live_url ...
+browser_handover{take:false}  -> snapshot of the page after the login
+```
+
+While the handover is on, `browser_exec`, `Tab.Snapshot` and screenshots are
+refused; `browser_restart` is refused too, because a restart would drop the
+person's session mid-form. `tabs()` stays readable — listing tabs is not access
+to the page.
+
+The live view is the server's own HTTP listener, not a second process:
+
+```
+GET  /live?t=TOKEN     one HTML page: canvas + EventSource + POST
+GET  /frames?t=TOKEN   text/event-stream, data: {"jpeg": "...", "vw": 1440, "vh": 757}
+POST /input?t=TOKEN    {"type":"mouse|wheel|key|text", ...} -> Input.dispatch*
+POST /release?t=TOKEN  same as take:false
+```
+
+- Frames come from `Page.startScreencast` (JPEG, quality 70, max 1280×900). Every
+  frame is acknowledged, or Chrome stops sending; acknowledgements are serialised
+  in one goroutine so a slow viewer cannot stall the browser.
+- Coordinates are converted twice: the page turns image pixels into CSS pixels
+  using the viewport size in each frame, and CDP receives CSS pixels. The person
+  sees a scaled image; the site receives exact coordinates.
+- Input is accepted only while a handover is on: the agent's session and the
+  person's session never act on the same tab at the same time.
+- The token is random per handover and compared in constant time. A stale link
+  from a previous handover answers 404, not a page.
+- Bind is loopback by default. The page can drive a logged-in browser; exposing it
+  is a decision the operator makes with `-live-addr`, and the README says how to
+  forward the port instead.
+- Keystrokes are not stored: no log line, no buffer, no file. The password exists
+  only in the page's field, exactly as if it were typed into the site.
+
 ## Security boundaries
 
 The browser holds the profile's cookies, so a script that can navigate can read

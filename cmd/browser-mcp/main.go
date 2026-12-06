@@ -31,6 +31,8 @@ func main() {
 	timeout := flag.Duration("timeout", def.DefaultTimeout, "timeout of one browser operation")
 	readyTimeout := flag.Duration("ready-timeout", def.ReadyTimeout,
 		"how long a navigation waits for the page to become readable")
+	liveAddr := flag.String("live-addr", def.LiveAddr,
+		"where the live view listens while a person drives a tab (empty disables it)")
 	httpAddr := flag.String("http", "", "serve Streamable HTTP on this address instead of stdio, e.g. 127.0.0.1:7790")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 
@@ -44,6 +46,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  BROWSER_MCP_CHROME     browser binary (same as --chrome)\n")
 		fmt.Fprintf(os.Stderr, "  BROWSER_MCP_HEADLESS   1 or 0 (same as --headless)\n")
 		fmt.Fprintf(os.Stderr, "  BROWSER_MCP_USER_AGENT user agent (same as --user-agent)\n")
+		fmt.Fprintf(os.Stderr, "\nThe live view binds to loopback: forward it over ssh to open it elsewhere.\n")
 	}
 
 	flag.Parse()
@@ -61,6 +64,7 @@ func main() {
 		UserAgent:      *userAgent,
 		DefaultTimeout: *timeout,
 		ReadyTimeout:   *readyTimeout,
+		LiveAddr:       *liveAddr,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

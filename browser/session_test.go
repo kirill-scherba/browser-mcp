@@ -214,7 +214,6 @@ func TestTabsAreHandles(t *testing.T) {
 	}
 }
 
-
 // TestGotoReturnsWhilePageKeepsLoading is the regression test for a page that
 // never fires the load event: a response that starts, flushes its body and then
 // stays open. Before the fix the call sat until the operation timeout.

@@ -119,6 +119,24 @@ const rows = t.count("css=tr");
 `console.log(...)` from the script, and `console` output of the page, come back
 under `logs`. Images come back as image content of the result.
 
+## Login and handover
+
+When a page wants a password, a one-time code or a consent the agent must not
+know, stop and hand the tab to the person:
+
+```js
+// the agent, before a login form
+browser_handover({take: true})     // -> {live_url, tab, url, snapshot}
+browser_handover({take: false})    // -> {snapshot} of the page after the login
+```
+
+While the handover is on, the agent has no access to the tab: `browser_exec`,
+snapshots and screenshots are refused with the reason and the way back. The
+person opens `live_url`, sees the tab, clicks and types in it — the password goes
+straight into the page and never into the chat. They press «Отдать управление»
+(or the agent calls `take: false`), and the answer carries a fresh snapshot.
+Refs from that snapshot are valid: continue from the page the person left.
+
 ## Result
 
 ```json

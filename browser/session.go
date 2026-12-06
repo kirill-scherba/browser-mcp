@@ -111,6 +111,9 @@ func (s *Session) Exec(code string, timeout time.Duration) ExecResult {
 	if strings.TrimSpace(code) == "" {
 		return ExecResult{OK: false, Error: "code is empty"}
 	}
+	if h := s.b.HandoverInfo(); h != nil {
+		return ExecResult{OK: false, Error: handoverRefusal(h)}
+	}
 	if timeout <= 0 {
 		timeout = s.b.opts.DefaultTimeout
 	}
@@ -235,6 +238,16 @@ func (s *Session) jsCall(op, tabID, argsJSON string) (string, error) {
 	return string(raw), nil
 }
 
+// handoverRefusal is what the agent reads while a person drives the tab. It
+// names the tab and the call that gives control back, because a model that gets
+// a bare "denied" tries again.
+func handoverRefusal(h *Handover) string {
+	return fmt.Sprintf("a person is driving tab %s since %s (page: %s). "+
+		"The agent has no access to the tab until they hand it back — "+
+		"call browser_handover with take=false when they are done.",
+		h.TabID, h.Since.Format("15:04:05"), h.URL)
+}
+
 func (s *Session) jsLog(level, text string) {
 	s.logs = append(s.logs, level+": "+text)
 	if len(s.logs) > 300 {
@@ -246,9 +259,9 @@ func (s *Session) jsLog(level, text string) {
 func (s *Session) addImage(png []byte) map[string]any {
 	s.images = append(s.images, Image{MIME: "image/png", Data: png})
 	return map[string]any{
-		"index": len(s.images),
-		"mime":  "image/png",
-		"bytes": len(png),
+		"index":      len(s.images),
+		"mime":       "image/png",
+		"bytes":      len(png),
 		"base64_len": base64.StdEncoding.EncodedLen(len(png)),
 	}
 }

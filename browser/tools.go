@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the server version, replaced at build time if needed.
-var Version = "0.1.1"
+var Version = "0.2.0"
 
 // ExecArgs are the arguments of browser_exec.
 type ExecArgs struct {
@@ -51,6 +51,12 @@ type TabInfo struct {
 	Title string `json:"title,omitempty"`
 }
 
+// HandoverArgs are the arguments of browser_handover.
+type HandoverArgs struct {
+	Take bool   `arg:"take,required" desc:"true: stop the agent and open the live view; false: take the tab back and return a fresh snapshot"`
+	Tab  string `arg:"tab" desc:"Tab to hand over (default: the current one)"`
+}
+
 // Status is what browser_status answers.
 type Status struct {
 	Running        bool      `json:"running"`
@@ -61,6 +67,7 @@ type Status struct {
 	Downloads      string    `json:"downloads"`
 	UptimeSec      int64     `json:"uptime_sec,omitempty"`
 	DefaultTimeout string    `json:"default_timeout"`
+	Handover       *Handover `json:"handover,omitempty"`
 	Tabs           []TabInfo `json:"tabs"`
 	LastError      string    `json:"last_error,omitempty"`
 }
@@ -69,6 +76,7 @@ type Status struct {
 func Tools(b *Browser, s *Session) []server.ServerTool {
 	return []server.ServerTool{
 		execTool(s),
+		handoverTool(b),
 		helpTool(),
 		statusTool(b, s),
 		restartTool(b, s),
@@ -152,6 +160,57 @@ func execResult(res ExecResult) *mcp.CallToolResult {
 	return result
 }
 
+// handoverTool stops the agent and lets a person log in.
+func handoverTool(b *Browser) server.ServerTool {
+	tool := mcp.NewTool("browser_handover",
+		mcp.WithDescription("Hand the tab to a person, or take it back. Use it when a page wants a "+
+			"login, a password, a one-time code or a consent the agent must not know. With take=true the "+
+			"agent loses the tab (scripts, snapshots and screenshots are refused), the answer carries the "+
+			"live_url to open and the snapshot of where the agent stopped. With take=false the answer "+
+			"carries a fresh snapshot of the page the person left — read it and continue."),
+		mcp.WithBoolean("take", mcp.Required(),
+			mcp.Description("true: stop the agent and open the live view; false: take the tab back")),
+		mcp.WithString("tab", mcp.Description("Tab to hand over (default: the current one)")),
+	)
+
+	return toolmcp.Tool(tool, func(ctx context.Context, in HandoverArgs) (*mcp.CallToolResult, error) {
+		if in.Take {
+			h, err := b.HandoverTake(in.Tab)
+			if err != nil {
+				return mcp.NewToolResultErrorFromErr("Error: handover: ", err), nil
+			}
+			return jsonResult(map[string]any{
+				"ok":       true,
+				"handover": h,
+				"snapshot": h.Snapshot,
+				"hint": "open live_url, log in there and hand the tab back; " +
+					"the password never reaches the chat and is not logged",
+			}), nil
+		}
+		snap, err := b.HandoverRelease()
+		if err != nil {
+			return mcp.NewToolResultErrorFromErr("Error: handover: ", err), nil
+		}
+		out := map[string]any{"ok": true, "snapshot": snap}
+		if t := b.Current(); t != nil {
+			out["tab"] = t.ID()
+			out["url"] = t.URL()
+			out["title"] = t.Title()
+		}
+		return jsonResult(out), nil
+	})
+}
+
+// jsonResult encodes a value as one text block, the shape every other answer in
+// this server has.
+func jsonResult(v any) *mcp.CallToolResult {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return mcp.NewToolResultErrorf("Error: encode result: %v", err)
+	}
+	return mcp.NewToolResultText(string(raw))
+}
+
 func helpTool() server.ServerTool {
 	tool := mcp.NewTool("browser_help",
 		mcp.WithDescription("Print the scripting API of browser_exec: tabs, navigation, snapshots, selectors, "+
@@ -217,6 +276,7 @@ func statusTool(b *Browser, s *Session) server.ServerTool {
 		if product := b.Version(); product != "" {
 			st.Chrome = fmt.Sprintf("%s (%s)", st.Chrome, product)
 		}
+		st.Handover = b.HandoverInfo()
 		return st, nil
 	})
 }
@@ -228,6 +288,10 @@ func restartTool(b *Browser, s *Session) server.ServerTool {
 		mcp.WithBoolean("fresh_profile", mcp.Description("Also throw the profile away: cookies, storage, logins")),
 	)
 	return toolmcp.Tool(tool, func(ctx context.Context, in RestartArgs) (map[string]any, error) {
+		if h := b.HandoverInfo(); h != nil {
+			return nil, fmt.Errorf("refusing to restart while a person drives tab %s: "+
+				"call browser_handover with take=false first", h.TabID)
+		}
 		b.Stop()
 		if in.FreshProfile {
 			if err := removeProfile(b.Options().ProfileDir); err != nil {
@@ -257,4 +321,6 @@ func resetTool(s *Session) server.ServerTool {
 func APIText() string { return helpDoc }
 
 // APIDescription is the resource description.
-func APIDescription() string { return "browser_exec scripting API: tabs, navigation, snapshot, selectors, actions, waiting" }
+func APIDescription() string {
+	return "browser_exec scripting API: tabs, navigation, snapshot, selectors, actions, waiting"
+}

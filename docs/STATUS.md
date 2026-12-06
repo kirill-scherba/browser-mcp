@@ -2,6 +2,27 @@
 
 ## Current version
 
+**v0.2.0** — six tools, one JavaScript scope over one Chromium, and a tab a
+person can take over to log in.
+
+## 0.2.0 — handover and the live view (M3, without a display)
+
+- [x] `browser_handover({take:true})` stops the agent: `browser_exec`, snapshots
+      and screenshots are refused with the tab, the page and the call that gives
+      control back; the answer carries `live_url` and the page the agent left
+- [x] `browser_handover({take:false})` returns a fresh snapshot of the page after
+      the login, with refs valid for the next call
+- [x] Live view served by the MCP server: `Page.startScreencast` → SSE frames,
+      `Input.dispatch*` ← POST, canvas painted page in the browser of the person
+- [x] Token per handover, loopback by default, `/input` refuses unless a handover
+      is on; no keystroke is stored anywhere
+- [x] `browser_status` reports the handover; `browser_restart` refuses while one is on
+- [x] Tests: refusal contract, text reaching a field through the live endpoint
+      (including a shifted character), token authorization, a real frame in the stream
+- [x] Verified: a frame of the test page with the typed value is a real screenshot
+
+## Earlier
+
 **v0.1.1** — five tools, one JavaScript scope over one Chromium, M1 of the plan.
 0.1.1 fixed navigation: `goto`/`back`/`forward`/`reload` wait for `readyState`
 instead of the load event, so a page that never finishes loading no longer hangs
@@ -52,10 +73,13 @@ the call (issue #3).
 
 ## Phase 3 (M3) — human in the loop
 
-- [ ] Headful takeover: `--headless=false` on a machine with a display
-- [ ] `handover(true)`: `browser_exec` refuses while a person drives the tab
-- [ ] Live view: `Page.startScreencast` into a small page with input forwarding
-      (the only sane option on a machine without X, e.g. this one)
+- [x] `handover(true)`: `browser_exec` refuses while a person drives the tab
+- [x] Live view: `Page.startScreencast` into a small page with input forwarding
+- [ ] Headful takeover: `--headless=false` on a machine with a display, so the
+      person can simply use the window instead of the live view
+- [ ] Frames while the page is idle: the stream repaints on change only, so a
+      static page shows its last frame — fine for a login form, worth a refresh
+      button later
 
 ## Known issues
 

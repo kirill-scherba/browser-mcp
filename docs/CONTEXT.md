@@ -35,6 +35,7 @@ a language with state.
 ## Tools
 
 - `browser_exec` — JavaScript in the persistent scope; returns value, logs, images
+- `browser_handover` — stops the agent and hands the tab to a person, or takes it back
 - `browser_help` — the API cheat sheet (`browser://api` resource serves the same text)
 - `browser_status` — running, binary, profile, tabs, timeout, last error
 - `browser_restart` — restart Chromium; `fresh_profile` also throws cookies away
@@ -66,11 +67,17 @@ a language with state.
    the server; the profile survives. A daemon that outlives the MCP server was
    rejected: the house rule is that everything a server needs starts with it.
 9. **Images travel as MCP image content**, not as base64 inside JSON text.
-10. **Navigation waits for `readyState`, not for `load`.** A page that holds a
+10. **A password is never asked for in chat.** The tab changes hands:
+    `browser_handover({take:true})` refuses every agent call on that tab and hands
+    out a live URL; the person types in the page; `take:false` returns a fresh
+    snapshot. The live view is served by the MCP server (screencast over SSE,
+    input over POST) because this host has no display, and because a second
+    service would be a second thing to install.
+11. **Navigation waits for `readyState`, not for `load`.** A page that holds a
     request open never fires the load event; waiting for it turned a 0.7 s page
     (cooksy.teonet.app) into a 60 s timeout. The wait is capped by
     `-ready-timeout`, and hitting the cap is a note, not an error.
-11. **Big values spill to a file.** A value over 20 000 characters is written to
+12. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 
@@ -88,6 +95,8 @@ browser/api.go            the operation table: one JSON-in/JSON-out dispatcher
 browser/session.go        goja runtime, logs, images, exec, timeout, spill
 browser/api.js            the JS API (embedded): tabs, methods, console
 browser/help.md           the cheat sheet (embedded), served by tool and resource
+browser/live.go           handover: state, refusals, live view (SSE + input)
+browser/live.html         the page a person drives the tab with
 browser/tools.go          MCP tools with toolargs
 browser/run.go            server wiring, transports, resource
 ```

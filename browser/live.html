@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>browser-mcp — живая вкладка</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #14161a; color: #d7dbe0;
+    font: 13px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #bar { display: flex; gap: 12px; align-items: center; padding: 8px 12px;
+    background: #1c1f25; border-bottom: 1px solid #2b3038; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: #e0b341; }
+  #tab { font-weight: 600; }
+  #url { color: #8a93a0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  button { background: #2b3038; color: #d7dbe0; border: 1px solid #3a414b;
+    border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; }
+  button:hover { background: #343a43; }
+  #stage { position: absolute; inset: 44px 0 0 0; display: flex; align-items: flex-start;
+    justify-content: center; overflow: auto; }
+  canvas { display: block; cursor: default; outline: none; max-width: 100%; height: auto; }
+  #msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    text-align: center; color: #8a93a0; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="dot"></span>
+  <span id="tab">{{TAB}}</span>
+  <span id="url">{{URL}}</span>
+  <button id="release" title="Вернуть управление агенту">Отдать управление</button>
+</div>
+<div id="stage">
+  <canvas id="c" tabindex="0"></canvas>
+  <div id="msg">подключаюсь к вкладке…</div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var token = new URLSearchParams(location.search).get("t");
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var msg = document.getElementById("msg");
+  var urlLabel = document.getElementById("url");
+  var release = document.getElementById("release");
+
+  var vw = 0, vh = 0;           // viewport size in CSS pixels
+  var scaleX = 1, scaleY = 1;   // image pixel -> CSS pixel
+  var connected = false;
+
+  function post(payload) {
+    return fetch("/input?t=" + encodeURIComponent(token), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).catch(function () {});
+  }
+
+  function draw(jpeg) {
+    var img = new Image();
+    img.onload = function () {
+      if (canvas.width !== img.naturalWidth) {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+      }
+      scaleX = vw > 0 ? vw / img.naturalWidth : 1;
+      scaleY = vh > 0 ? vh / img.naturalHeight : 1;
+      ctx.drawImage(img, 0, 0);
+      msg.style.display = "none";
+    };
+    img.src = "data:image/jpeg;base64," + jpeg;
+  }
+
+  var stream = new EventSource("/frames?t=" + encodeURIComponent(token));
+  stream.onmessage = function (e) {
+    var frame;
+    try { frame = JSON.parse(e.data); } catch (err) { return; }
+    if (frame.vw) vw = frame.vw;
+    if (frame.vh) vh = frame.vh;
+    if (frame.jpeg) draw(frame.jpeg);
+    connected = true;
+  };
+  stream.onerror = function () {
+    if (!connected) {
+      msg.style.display = "";
+      msg.textContent = "нет потока: перехват, возможно, уже завершён";
+    }
+  };
+
+  // Coordinates: the canvas is the page image; the page wants CSS pixels.
+  function point(e) {
+    var r = canvas.getBoundingClientRect();
+    var x = (e.clientX - r.left) * (canvas.width / r.width) * scaleX;
+    var y = (e.clientY - r.top) * (canvas.height / r.height) * scaleY;
+    return { x: x, y: y };
+  }
+
+  canvas.addEventListener("mousedown", function (e) {
+    var p = point(e);
+    post({ type: "mouse", kind: "down", x: p.x, y: p.y,
+      button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left",
+      click_count: e.detail || 1, modifiers: mods(e) });
+  });
+  canvas.addEventListener("mouseup", function (e) {
+    var p = point(e);
+    post({ type: "mouse", kind: "up", x: p.x, y: p.y,
+      button: e.button === 2 ? "right" : e.button === 1 ? "middle" : "left",
+      click_count: e.detail || 1, modifiers: mods(e) });
+  });
+  canvas.addEventListener("mousemove", function (e) {
+    var p = point(e);
+    post({ type: "mouse", kind: "move", x: p.x, y: p.y, button: "none", modifiers: mods(e) });
+  });
+  canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var p = point(e);
+    post({ type: "wheel", x: p.x, y: p.y, dx: e.deltaX, dy: e.deltaY });
+  }, { passive: false });
+  canvas.addEventListener("click", function () { canvas.focus(); });
+
+  function mods(e) {
+    return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  }
+
+  function sendKey(e, kind) {
+    // Printable characters travel with the event; shortcuts do not.
+    var printable = e.key && e.key.length === 1;
+    var shortcut = e.ctrlKey || e.altKey || e.metaKey;
+    post({
+      type: "key", kind: kind,
+      key: e.key === " " ? " " : e.key,
+      code: e.code,
+      vk: e.keyCode || 0,
+      modifiers: mods(e),
+      text: kind === "down" && printable && !shortcut ? e.key : ""
+    });
+  }
+
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "F5" || (e.ctrlKey && e.key === "r")) return; // keep reload for the viewer
+    e.preventDefault();
+    sendKey(e, "down");
+  }, { capture: true });
+  window.addEventListener("keyup", function (e) {
+    e.preventDefault();
+    sendKey(e, "up");
+  }, { capture: true });
+  window.addEventListener("paste", function (e) {
+    var text = (e.clipboardData || window.clipboardData).getData("text");
+    if (text) {
+      e.preventDefault();
+      post({ type: "text", text: text });
+    }
+  });
+
+  release.addEventListener("click", function () {
+    release.disabled = true;
+    release.textContent = "возвращаю…";
+    fetch("/release?t=" + encodeURIComponent(token), { method: "POST" })
+      .then(function () {
+        document.getElementById("dot").style.background = "#4caf50";
+        msg.style.display = "";
+        msg.textContent = "управление возвращено агенту";
+        stream.close();
+      })
+      .catch(function () {
+        release.disabled = false;
+        release.textContent = "Отдать управление";
+      });
+  });
+
+  urlLabel.title = urlLabel.textContent;
+  canvas.focus();
+})();
+</script>
+</body>
+</html>

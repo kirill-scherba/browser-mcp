@@ -16,3 +16,8 @@ var prelude string
 //
 //go:embed help.md
 var helpDoc string
+
+// livePage is the page a person opens to see and drive a handed-over tab.
+//
+//go:embed live.html
+var livePage string
