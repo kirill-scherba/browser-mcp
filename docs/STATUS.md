@@ -2,9 +2,23 @@
 
 ## Current version
 
-**v0.3.1** — six tools, one JavaScript scope over one Chromium, and a screen that
+**v0.3.2** — six tools, one JavaScript scope over one Chromium, and a screen that
 is a module of the installation: a person logs in on a phone and hands the tab
 back.
+
+## 0.3.2 — taps work on a phone
+
+- [x] A tap is sent as mouse down+up; a failing handler shows its error in the
+      note line instead of doing nothing silently
+- [x] `setPointerCapture` removed from the touch path: on a touch pointer it
+      threw, and the whole gesture was lost with it — the tap arrived as
+      `pointerdown/pointerup/click` and nothing reached the page
+- [x] The gesture ends on a window listener too, so a finger that leaves the
+      canvas still finishes the tap
+- [x] Tests: a real `Input.dispatchTouchEvent` tap lands on the page at the
+      canvas centre; a drag scrolls the page and leaves no click behind
+- [x] The screen's listener is closed with the browser, so a restart does not
+      leave a port held
 
 ## 0.3.x — the screen is a module
 

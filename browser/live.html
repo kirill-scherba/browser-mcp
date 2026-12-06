@@ -243,20 +243,33 @@
 
   function post(payload) { api("api/input", payload).catch(function () {}); }
 
+  // A failing handler must say so: silent taps are the worst bug this screen
+  // can have, and a person cannot debug them from a phone.
+  function fail(where, err) {
+    note.textContent = "ошибка (" + where + "): " + (err && err.message ? err.message : err);
+  }
+  function guard(where, fn) {
+    return function (e) {
+      try { fn(e); } catch (err) { fail(where, err); }
+    };
+  }
+
   var drag = null;
-  canvas.addEventListener("pointerdown", function (e) {
+
+  canvas.addEventListener("pointerdown", guard("pointerdown", function (e) {
     var p = toPage(e);
-    if (!p) return;
-    canvas.setPointerCapture(e.pointerId);
+    if (!p) { fail("pointerdown", "кадр ещё не пришёл"); return; }
     if (e.pointerType === "mouse") {
       post({ type: "mouse", kind: "down", x: p.x, y: p.y, button: "left",
         click_count: e.detail || 1, modifiers: mods(e) });
       return;
     }
-    drag = { x: p.x, y: p.y, moved: 0, lastY: p.y, t: Date.now() };
-  });
+    // No pointer capture here: on a touch pointer it can throw, and the whole
+    // gesture was lost with it. The window listeners below finish the tap.
+    drag = { x: p.x, y: p.y, moved: 0, lastY: p.y, pointerId: e.pointerId };
+  }));
 
-  canvas.addEventListener("pointermove", function (e) {
+  canvas.addEventListener("pointermove", guard("pointermove", function (e) {
     var p = toPage(e);
     if (!p) return;
     if (e.pointerType === "mouse") {
@@ -267,29 +280,35 @@
     var dy = drag.lastY - p.y;
     drag.moved += Math.abs(dy);
     drag.lastY = p.y;
-    if (drag.moved > 8) {
+    if (drag.moved > 10) {
       // A finger that moves is a scroll, not a click: this is how a phone
       // scrolls a page, and it is what the person expects under the thumb.
       post({ type: "wheel", x: p.x, y: p.y, dx: 0, dy: dy * 1.6 });
     }
-  });
+  }));
 
-  canvas.addEventListener("pointerup", function (e) {
-    var p = toPage(e);
-    if (!p) return;
+  function finishPointer(e) {
     if (e.pointerType === "mouse") {
-      post({ type: "mouse", kind: "up", x: p.x, y: p.y, button: "left",
+      var p = toPage(e);
+      if (p) post({ type: "mouse", kind: "up", x: p.x, y: p.y, button: "left",
         click_count: e.detail || 1, modifiers: mods(e) });
       return;
     }
-    if (drag && drag.moved <= 8) {
-      post({ type: "mouse", kind: "down", x: drag.x, y: drag.y, button: "left", click_count: 1, modifiers: 0 });
-      setTimeout(function () {
-        post({ type: "mouse", kind: "up", x: drag.x, y: drag.y, button: "left", click_count: 1, modifiers: 0 });
-      }, 30);
-    }
+    if (!drag) return;
+    var d = drag;
     drag = null;
-  });
+    if (d.moved > 10) return;
+    // A tap: down and up in the same place, which the page turns into a click.
+    post({ type: "mouse", kind: "down", x: d.x, y: d.y, button: "left", click_count: 1, modifiers: 0 });
+    setTimeout(function () {
+      post({ type: "mouse", kind: "up", x: d.x, y: d.y, button: "left", click_count: 1, modifiers: 0 });
+    }, 40);
+  }
+  canvas.addEventListener("pointerup", guard("pointerup", finishPointer));
+  canvas.addEventListener("pointercancel", function () { drag = null; });
+  // The finger may leave the canvas before it lifts; the gesture still ends here.
+  window.addEventListener("pointerup", guard("window pointerup", finishPointer));
+  window.addEventListener("pointercancel", function () { drag = null; });
 
   canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 

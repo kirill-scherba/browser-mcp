@@ -210,6 +210,7 @@ type ModuleServer struct {
 
 	mu     sync.Mutex
 	token  string
+	ln     net.Listener
 	srv    *http.Server
 	mux    *http.ServeMux
 	mcpSrv http.Handler
@@ -249,11 +250,30 @@ func (ms *ModuleServer) ClearViewport() {
 
 // Serve serves HTTP on the listener until it is closed.
 func (ms *ModuleServer) Serve(ln net.Listener) error {
+	srv := &http.Server{Handler: ms.mux, ReadHeaderTimeout: 10 * time.Second}
 	ms.mu.Lock()
-	ms.srv = &http.Server{Handler: ms.mux, ReadHeaderTimeout: 10 * time.Second}
-	srv := ms.srv
+	ms.srv = srv
+	ms.ln = ln
 	ms.mu.Unlock()
 	return srv.Serve(ln)
+}
+
+// Close stops the screen. The browser it shows dies separately: this is only the
+// door a person comes through.
+func (ms *ModuleServer) Close() error {
+	ms.mu.Lock()
+	ln, srv := ms.ln, ms.srv
+	ms.ln, ms.srv = nil, nil
+	ms.mu.Unlock()
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
 }
 
 // Handler exposes the routes for tests and for an installation that mounts a

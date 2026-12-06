@@ -215,6 +215,10 @@ func (b *Browser) stopLocked() {
 	b.order = nil
 	b.current = ""
 	b.base = nil
+	if b.screen != nil {
+		_ = b.screen.Close()
+		b.screen = nil
+	}
 
 	var proc *os.Process
 	if b.br != nil {
