@@ -2,8 +2,27 @@
 
 ## Current version
 
-**v0.2.0** — six tools, one JavaScript scope over one Chromium, and a tab a
-person can take over to log in.
+**v0.3.1** — six tools, one JavaScript scope over one Chromium, and a screen that
+is a module of the installation: a person logs in on a phone and hands the tab
+back.
+
+## 0.3.x — the screen is a module
+
+- [x] `-addr`: one process serves the screen, its API and MCP at `/mcp`; the
+      installation proxies `/api/module/browser/…` and the relay carries it, so a
+      phone gets the window without a port forward
+- [x] `module.json` and a registry entry; the gateway no longer starts a second
+      process on the same profile
+- [x] The screen measures itself and sets the page to that size
+      (`Emulation.setDeviceMetricsOverride`): the site reflows as on a phone and
+      fills the window instead of being shrunk into a thumbnail, and it scrolls
+- [x] Tab strip: list, switch, close, open; the address bar navigates
+- [x] A tap is a click, a finger drag scrolls the page, mouse drag stays a drag;
+      keys Enter/Tab/⌫/Esc and a text box for the soft keyboard
+- [x] A frame is `Page.captureScreenshot` per request — no screencast session, no
+      acknowledgements, nothing for a proxy to break
+- [x] The page size is restored on release, before the snapshot, so the agent
+      continues from the layout it will actually see
 
 ## 0.2.0 — handover and the live view (M3, without a display)
 

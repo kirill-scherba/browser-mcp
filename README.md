@@ -60,17 +60,27 @@ browser, sees the tab as a live stream, clicks and types in it, and presses
 «Отдать управление». The password goes straight into the page: it is not in the
 chat, not in a log, and not in any file the agent can read.
 
-The live view is served by the MCP server itself, not by a second process: frames
-over server-sent events (`Page.startScreencast`), input over POST
-(`Input.dispatch*`). It listens on loopback with a token that is rotated for every
-handover; to see it from another machine, forward the port over ssh:
+The screen is a **module of the installation**, not a separate service: one
+process serves the screen, its API and MCP on one loopback address, and AnyText
+proxies `/api/module/browser/…` to it. The relay already carries that path, so a
+phone in the client sees the window exactly like the machine does — no port
+forwarding, no second tunnel.
+
+The screen is built for a phone. It measures itself and asks the page to be that
+size (`Emulation.setDeviceMetricsOverride`), so the site reflows as on a phone
+instead of a desktop window shrunk into a thumbnail. A tap is a click, a finger
+drag scrolls the page, the tab strip opens, switches and closes tabs, the address
+bar navigates, and a text box feeds the soft keyboard into the focused field —
+which is how a password gets typed without ever passing the agent.
+
+One process for both jobs:
 
 ```
-ssh -L 7799:127.0.0.1:7799 user@host
+browser-mcp -addr 127.0.0.1:7890     # screen + API + MCP
 ```
 
-`-live-addr` sets the address (`127.0.0.1:0` is a free loopback port; empty
-disables the live view).
+`module.json` is the registry entry. `-live-addr` keeps the standalone case (a
+random loopback port; empty disables the screen).
 
 ## Quick start
 

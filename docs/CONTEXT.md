@@ -67,17 +67,25 @@ a language with state.
    the server; the profile survives. A daemon that outlives the MCP server was
    rejected: the house rule is that everything a server needs starts with it.
 9. **Images travel as MCP image content**, not as base64 inside JSON text.
-10. **A password is never asked for in chat.** The tab changes hands:
+10. **The screen is a module, not a link.** One process serves the screen and
+    `/mcp`; the installation proxies `/api/module/browser/…`, and the relay
+    already carries that path to a phone. A port forward was the first answer and
+    it was wrong: the person is on a phone, and the machine has no display.
+11. **The page is told to be the size of the window.** The screen measures itself
+    and applies `Emulation.setDeviceMetricsOverride`, so the site reflows like on
+    a phone; a desktop page shrunk into a thumbnail is unreadable and cannot be
+    scrolled. On release the override is cleared before the snapshot.
+12. **A password is never asked for in chat.** The tab changes hands:
     `browser_handover({take:true})` refuses every agent call on that tab and hands
     out a live URL; the person types in the page; `take:false` returns a fresh
-    snapshot. The live view is served by the MCP server (screencast over SSE,
-    input over POST) because this host has no display, and because a second
-    service would be a second thing to install.
-11. **Navigation waits for `readyState`, not for `load`.** A page that holds a
+    snapshot. The screen is served by the MCP server itself, as a module of the
+    installation, because this host has no display and because a second service
+    would be a second thing to install.
+13. **Navigation waits for `readyState`, not for `load`.** A page that holds a
     request open never fires the load event; waiting for it turned a 0.7 s page
     (cooksy.teonet.app) into a 60 s timeout. The wait is capped by
     `-ready-timeout`, and hitting the cap is a note, not an error.
-12. **Big values spill to a file.** A value over 20 000 characters is written to
+14. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 
