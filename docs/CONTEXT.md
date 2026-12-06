@@ -66,7 +66,11 @@ a language with state.
    the server; the profile survives. A daemon that outlives the MCP server was
    rejected: the house rule is that everything a server needs starts with it.
 9. **Images travel as MCP image content**, not as base64 inside JSON text.
-10. **Big values spill to a file.** A value over 20 000 characters is written to
+10. **Navigation waits for `readyState`, not for `load`.** A page that holds a
+    request open never fires the load event; waiting for it turned a 0.7 s page
+    (cooksy.teonet.app) into a 60 s timeout. The wait is capped by
+    `-ready-timeout`, and hitting the cap is a note, not an error.
+11. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 

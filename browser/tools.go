@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the server version, replaced at build time if needed.
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // ExecArgs are the arguments of browser_exec.
 type ExecArgs struct {

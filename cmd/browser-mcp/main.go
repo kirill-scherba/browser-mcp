@@ -29,6 +29,8 @@ func main() {
 	userAgent := flag.String("user-agent", os.Getenv("BROWSER_MCP_USER_AGENT"),
 		"user agent to send (default: a normal Chrome user agent when headless)")
 	timeout := flag.Duration("timeout", def.DefaultTimeout, "timeout of one browser operation")
+	readyTimeout := flag.Duration("ready-timeout", def.ReadyTimeout,
+		"how long a navigation waits for the page to become readable")
 	httpAddr := flag.String("http", "", "serve Streamable HTTP on this address instead of stdio, e.g. 127.0.0.1:7790")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 
@@ -58,6 +60,7 @@ func main() {
 		WindowSize:     *windowSize,
 		UserAgent:      *userAgent,
 		DefaultTimeout: *timeout,
+		ReadyTimeout:   *readyTimeout,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

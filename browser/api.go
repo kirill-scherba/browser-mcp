@@ -98,28 +98,32 @@ func (s *Session) tabCall(t *Tab, op string, raw json.RawMessage) (any, error) {
 		if err := decode(raw, &a); err != nil {
 			return nil, err
 		}
-		if err := t.Navigate(a.URL); err != nil {
+		note, err := t.Navigate(a.URL)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"url": t.URL(), "title": t.Title()}, nil
+		return navResult(t, note), nil
 
 	case "back":
-		if err := t.Back(); err != nil {
+		note, err := t.Back()
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"url": t.URL(), "title": t.Title()}, nil
+		return navResult(t, note), nil
 
 	case "forward":
-		if err := t.Forward(); err != nil {
+		note, err := t.Forward()
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"url": t.URL(), "title": t.Title()}, nil
+		return navResult(t, note), nil
 
 	case "reload":
-		if err := t.Reload(); err != nil {
+		note, err := t.Reload()
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"url": t.URL(), "title": t.Title()}, nil
+		return navResult(t, note), nil
 
 	case "url":
 		return t.URL(), nil
@@ -532,6 +536,16 @@ func (s *Session) tabOf(id string) (*Tab, error) {
 		return nil, fmt.Errorf("no such tab: %s (tabs: %s)", id, tabIDs(s.b))
 	}
 	return t, nil
+}
+
+// navResult is what a navigation answers: where the tab is now, and why it may
+// still be incomplete.
+func navResult(t *Tab, note string) map[string]any {
+	out := map[string]any{"url": t.URL(), "title": t.Title()}
+	if note != "" {
+		out["note"] = note
+	}
+	return out
 }
 
 func tabIDs(b *Browser) string {

@@ -72,63 +72,143 @@ func (t *Tab) run(fn func(context.Context) error, timeout time.Duration) error {
 	return chromedp.Run(ctx, chromedp.ActionFunc(fn))
 }
 
-// Navigate opens a URL and waits for the load event.
-func (t *Tab) Navigate(url string) error {
+// Navigate opens a URL and waits until the document is parsed and its scripts
+// have run.
+//
+// It deliberately does not wait for the load event: a page that keeps a request
+// open — long polling, an analytics beacon, a service worker — never fires it,
+// and the call would hang until the operation timeout. Waiting for
+// document.readyState is what a script needs anyway; whatever else the page
+// loads is the script's business, expressed with waitFor.
+//
+// The returned note is empty when the page became ready, and says so when it did
+// not within the ready timeout: the page is usually usable either way.
+func (t *Tab) Navigate(url string) (string, error) {
 	if strings.TrimSpace(url) == "" {
-		return errors.New("empty url")
-	}
-	timeout := t.b.opts.DefaultTimeout
-	if timeout < 45*time.Second {
-		timeout = 45 * time.Second
+		return "", errors.New("empty url")
 	}
 	err := t.run(func(ctx context.Context) error {
-		return chromedp.Navigate(url).Do(ctx)
-	}, timeout)
+		_, _, _, _, err := page.Navigate(url).Do(ctx)
+		return err
+	}, 30*time.Second)
 	if err != nil {
-		return fmt.Errorf("navigate %s: %w", url, err)
+		return "", fmt.Errorf("navigate %s: %w", url, err)
 	}
 	t.mu.Lock()
 	t.url = url
 	t.invalidateRefsLocked()
 	t.mu.Unlock()
+
+	note := t.waitReady()
 	_ = t.RefreshTitle()
-	return nil
+	return note, nil
 }
 
 // Back goes one entry back in history.
-func (t *Tab) Back() error {
-	if err := t.run(func(ctx context.Context) error {
-		return chromedp.NavigateBack().Do(ctx)
-	}, 30*time.Second); err != nil {
-		return fmt.Errorf("back: %w", err)
+func (t *Tab) Back() (string, error) {
+	if err := t.history(-1); err != nil {
+		return "", fmt.Errorf("back: %w", err)
 	}
 	t.mu.Lock()
 	t.invalidateRefsLocked()
 	t.mu.Unlock()
-	return nil
+	return t.waitReady(), nil
 }
 
 // Forward goes one entry forward in history.
-func (t *Tab) Forward() error {
-	if err := t.run(func(ctx context.Context) error {
-		return chromedp.NavigateForward().Do(ctx)
-	}, 30*time.Second); err != nil {
-		return fmt.Errorf("forward: %w", err)
+func (t *Tab) Forward() (string, error) {
+	if err := t.history(+1); err != nil {
+		return "", fmt.Errorf("forward: %w", err)
 	}
-	return nil
+	return t.waitReady(), nil
 }
 
 // Reload reloads the page.
-func (t *Tab) Reload() error {
+func (t *Tab) Reload() (string, error) {
 	if err := t.run(func(ctx context.Context) error {
-		return chromedp.Reload().Do(ctx)
-	}, 45*time.Second); err != nil {
-		return fmt.Errorf("reload: %w", err)
+		return page.Reload().Do(ctx)
+	}, 30*time.Second); err != nil {
+		return "", fmt.Errorf("reload: %w", err)
 	}
 	t.mu.Lock()
 	t.invalidateRefsLocked()
 	t.mu.Unlock()
-	return nil
+	return t.waitReady(), nil
+}
+
+// history moves along the session history without waiting for any event.
+func (t *Tab) history(step int) error {
+	var entryID int64
+	haveEntry := false
+	if err := t.run(func(ctx context.Context) error {
+		cur, entries, err := page.GetNavigationHistory().Do(ctx)
+		if err != nil {
+			return err
+		}
+		next := int(cur) + step
+		if next < 0 || next >= len(entries) {
+			return fmt.Errorf("no history entry in that direction")
+		}
+		entryID = entries[next].ID
+		haveEntry = true
+		return nil
+	}, 20*time.Second); err != nil {
+		return err
+	}
+	if !haveEntry {
+		return fmt.Errorf("no history entry in that direction")
+	}
+	return t.run(func(ctx context.Context) error {
+		return page.NavigateToHistoryEntry(entryID).Do(ctx)
+	}, 20*time.Second)
+}
+
+// waitReady polls document.readyState after a navigation and returns a note when
+// the page did not reach a usable state in time. Two consecutive good reads and
+// a short initial pause keep it from accepting the previous document's state,
+// which is still readable for a moment right after the navigation starts.
+func (t *Tab) waitReady() string {
+	timeout := t.b.opts.ReadyTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	time.Sleep(120 * time.Millisecond)
+
+	good := 0
+	var last string
+	for {
+		state, err := t.readyState()
+		if err == nil {
+			last = state
+			if state == "interactive" || state == "complete" {
+				good++
+				if good >= 2 {
+					return ""
+				}
+			} else {
+				good = 0
+			}
+		} else {
+			good = 0
+		}
+		if time.Now().After(deadline) {
+			if last == "" {
+				last = "unknown"
+			}
+			return fmt.Sprintf("page did not become ready within %s (readyState=%s); "+
+				"it is probably usable — wait for what you need with waitFor", timeout, last)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// readyState reads document.readyState without failing on a document that is
+// being replaced.
+func (t *Tab) readyState() (string, error) {
+	var state string
+	err := t.Evaluate("document.readyState", &state)
+	return state, err
 }
 
 // URL is the address of the page.

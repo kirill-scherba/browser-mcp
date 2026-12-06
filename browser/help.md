@@ -31,9 +31,19 @@ t.close()
 ## Navigation
 
 ```js
-t.goto("https://hh.ru")   // -> {url, title}, waits for load
+t.goto("https://hh.ru")   // -> {url, title, note?}, waits until the page is readable
 t.back(); t.forward(); t.reload()
 t.url(); t.title()
+```
+
+`goto` returns as soon as the document is parsed and its scripts have run
+(`readyState`). It does not wait for the load event, because a page that keeps a
+request open never fires it. When the page is still loading after the ready
+timeout, the answer carries `note` — read what you need with `waitFor` instead of
+calling `goto` again:
+
+```js
+t.waitFor({css: "#result"})
 ```
 
 ## Looking

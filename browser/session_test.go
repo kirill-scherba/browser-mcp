@@ -5,6 +5,7 @@
 package browser
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,13 @@ const testPage = `<!doctype html>
 // BROWSER_MCP_TEST is not set.
 func newTestSession(t *testing.T) *Session {
 	t.Helper()
+	return newTestSessionWith(t, nil)
+}
+
+// newTestSessionWith starts a headless browser and lets a test adjust the
+// options before it does.
+func newTestSessionWith(t *testing.T, adjust func(*Options)) *Session {
+	t.Helper()
 	if os.Getenv("BROWSER_MCP_TEST") == "" {
 		t.Skip("set BROWSER_MCP_TEST=1 to run browser tests")
 	}
@@ -40,6 +48,9 @@ func newTestSession(t *testing.T) *Session {
 	opts.ProfileDir = filepath.Join(t.TempDir(), "profile")
 	opts.DownloadDir = filepath.Join(t.TempDir(), "downloads")
 	opts.DefaultTimeout = 30 * time.Second
+	if adjust != nil {
+		adjust(&opts)
+	}
 
 	b := New(opts)
 	t.Cleanup(b.Stop)
@@ -200,5 +211,77 @@ func TestTabsAreHandles(t *testing.T) {
 	res = s.Exec(`b.close(); a.id`, 20*time.Second)
 	if !res.OK {
 		t.Fatalf("close failed: %s", res.Error)
+	}
+}
+
+
+// TestGotoReturnsWhilePageKeepsLoading is the regression test for a page that
+// never fires the load event: a response that starts, flushes its body and then
+// stays open. Before the fix the call sat until the operation timeout.
+func TestGotoReturnsWhilePageKeepsLoading(t *testing.T) {
+	// The server is created before the session so that its cleanup — which waits
+	// for open handlers — runs after the browser is gone.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.WriteString(w, `<!doctype html><html><head><title>Slow</title></head>`+
+			`<body><h1>Slow page</h1><p>content is here already</p>`); err != nil {
+			return
+		}
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	s := newTestSessionWith(t, func(o *Options) {
+		o.ReadyTimeout = 2 * time.Second
+	})
+
+	start := time.Now()
+	res := s.Exec(`
+		var nav = t.goto("`+srv.URL+`");
+		({note: nav.note || "", text: t.text("css=h1")})
+	`, 60*time.Second)
+	elapsed := time.Since(start)
+
+	if !res.OK {
+		t.Fatalf("goto failed: %s", res.Error)
+	}
+	if elapsed > 15*time.Second {
+		t.Fatalf("goto took %s: it must not wait for the load event", elapsed)
+	}
+	value, _ := res.Value.(map[string]any)
+	if note, _ := value["note"].(string); note == "" {
+		t.Fatalf("a page that never finishes loading must be reported in a note, got %v", value)
+	}
+	if text, _ := value["text"].(string); !strings.Contains(text, "Slow page") {
+		t.Fatalf("the page is not readable: %q", text)
+	}
+}
+
+func TestBackAndForward(t *testing.T) {
+	s := newTestSession(t)
+	srv := newTestServer(t)
+
+	res := s.Exec(`
+		t.goto("`+srv.URL+`/first");
+		t.goto("`+srv.URL+`/second");
+		var second = t.url();
+		t.back();
+		var first = t.url();
+		t.forward();
+		({second: second, first: first, forward: t.url()})
+	`, 60*time.Second)
+	if !res.OK {
+		t.Fatalf("history failed: %s", res.Error)
+	}
+	value, _ := res.Value.(map[string]any)
+	if first, _ := value["first"].(string); !strings.HasSuffix(first, "/first") {
+		t.Fatalf("back went to %q", first)
+	}
+	if forward, _ := value["forward"].(string); !strings.HasSuffix(forward, "/second") {
+		t.Fatalf("forward went to %q", forward)
 	}
 }

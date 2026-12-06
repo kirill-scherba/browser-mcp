@@ -2,7 +2,19 @@
 
 ## Current version
 
-**v0.1.0** — five tools, one JavaScript scope over one Chromium, M1 of the plan.
+**v0.1.1** — five tools, one JavaScript scope over one Chromium, M1 of the plan.
+0.1.1 fixed navigation: `goto`/`back`/`forward`/`reload` wait for `readyState`
+instead of the load event, so a page that never finishes loading no longer hangs
+the call (issue #3).
+
+## 0.1.1 — navigation no longer waits for the load event
+
+- [x] `goto`, `back`, `forward`, `reload` wait for `document.readyState` with
+      `-ready-timeout` (15 s default); exceeding it is a note on the answer
+- [x] `back`/`forward` use `GetNavigationHistory` + `NavigateToHistoryEntry`
+- [x] Regression test: a response that flushes its body and then stays open; the
+      call returns in seconds, the page is readable, the note says why
+- [x] Verified on cooksy.teonet.app: 60 s timeout → 0.7 s, page usable
 
 ## Phase 1 (M1) — done
 

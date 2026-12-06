@@ -41,6 +41,11 @@ type Options struct {
 	UserAgent string
 	// DefaultTimeout bounds one browser operation.
 	DefaultTimeout time.Duration
+	// ReadyTimeout bounds the wait for a navigation to reach a usable
+	// document. Exceeding it is a note, not a failure: a page that streams or
+	// long-polls never finishes loading, and the script knows better what it
+	// waits for.
+	ReadyTimeout time.Duration
 }
 
 // DefaultOptions returns the options the server uses when a flag is not given.
@@ -64,6 +69,7 @@ func DefaultOptions() Options {
 		DownloadDir:    dl,
 		WindowSize:     "1440,900",
 		DefaultTimeout: 60 * time.Second,
+		ReadyTimeout:   15 * time.Second,
 	}
 }
 
@@ -94,6 +100,9 @@ type Browser struct {
 func New(opts Options) *Browser {
 	if opts.DefaultTimeout <= 0 {
 		opts.DefaultTimeout = 60 * time.Second
+	}
+	if opts.ReadyTimeout <= 0 {
+		opts.ReadyTimeout = 15 * time.Second
 	}
 	if opts.WindowSize == "" {
 		opts.WindowSize = "1440,900"
@@ -406,7 +415,7 @@ func (b *Browser) newTabLocked(url string) *Tab {
 		_ = b.setUserAgentLocked(t)
 	}
 	if url != "" && url != "about:blank" {
-		if err := t.Navigate(url); err != nil {
+		if _, err := t.Navigate(url); err != nil {
 			b.lastErr = err
 		}
 	}

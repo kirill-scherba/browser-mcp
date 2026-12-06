@@ -112,6 +112,7 @@ the next step is obvious instead of blind.
 -window-size string   window size, WIDTH,HEIGHT (default "1440,900")
 -user-agent string    user agent (default: a normal Chrome user agent when headless)
 -timeout duration     timeout of one browser operation (default 1m0s)
+-ready-timeout dur    how long a navigation waits for the page to be readable (default 15s)
 -http string          serve Streamable HTTP on this address instead of stdio
 -version              print the version
 ```
@@ -128,6 +129,11 @@ Environment: `BROWSER_MCP_CHROME`, `BROWSER_MCP_HEADLESS`, `BROWSER_MCP_USER_AGE
   synchronous on purpose: browser calls block, and a promise layer would only add
   an event loop and a second way to be wrong. `return` at the top level is
   accepted by re-running the body as a function, and the answer says so.
+- Navigation waits for `document.readyState`, not for the load event: a page that
+  keeps a request open (long polling, a beacon that never closes) never fires
+  `load`, and waiting for it turned a 0.7 s page into a 60 s timeout. Exceeding
+  `-ready-timeout` is a note on the answer, not a failure — the page is usually
+  readable, and the script knows what it is waiting for.
 - While headless, the user agent is rewritten to a normal Chrome one: several
   sites serve their pages only to browsers that do not announce
   `HeadlessChrome`.
