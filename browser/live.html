@@ -288,7 +288,13 @@
       if (!s.handover) {
         setLive(false);
       } else {
-        if (!live) { setLive(true); measure(); startStream(); refreshTabs(); }
+        if (!live) {
+          // The page was opened before the handover (or after the previous one): its token is
+          // empty and nothing in it can change that. Reloading is the whole "take control" button,
+          // done by the page itself (07.12.2026).
+          window.location.reload();
+          return;
+        }
         if (s.tabs) renderTabs(s.tabs);
         if (s.url && document.activeElement !== urlField) urlField.value = s.url;
       }

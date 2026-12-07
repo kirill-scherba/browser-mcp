@@ -572,7 +572,7 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	// one rarely. A stream that captures forty times a second at a still picture
 	// burns a core for nothing, and one that captures slowly feels stuck while a
 	// person scrolls.
-	const active, idle = 40 * time.Millisecond, 300 * time.Millisecond
+	const active, idle = 100 * time.Millisecond, 300 * time.Millisecond
 	interval := active
 	quiet := 0
 	for {
