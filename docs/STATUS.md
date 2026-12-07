@@ -2,9 +2,23 @@
 
 ## Current version
 
-**v0.3.4** — six tools, one JavaScript scope over one Chromium, and a screen that
+**v0.3.5** — six tools, one JavaScript scope over one Chromium, and a screen that
 is a module of the installation: a person logs in on a phone and hands the tab
 back.
+
+## 0.3.5 — the browser remembers, and sleeps
+
+- [x] Open pages are remembered: `tabs.json` next to the profile keeps up to eight
+      URLs and the current one, written after navigation and on stop, restored on
+      the next start. Cookies and logins were already in the profile; this is
+      "where was I"
+- [x] An old tab list (over 30 days) is ignored: that is not a session, it is a
+      memory
+- [x] Chromium stops after `-idle-timeout` of silence (10 min by default, 0 keeps
+      it running). A handover never sleeps, and an open window keeps touching the
+      browser, so a person is never cut off
+- [x] Tests: three pages and the current one survive a restart; a silent browser
+      stops by itself
 
 ## 0.3.4 — two frames in flight, and inertia
 

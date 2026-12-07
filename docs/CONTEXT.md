@@ -93,7 +93,12 @@ a language with state.
     bytes of a stream arrived after 5.1 s instead of 0.1 s. The screen asks for a
     stream first and falls back to polling, so a direct connection takes the better
     path and a phone takes the working one.
-16. **Big values spill to a file.** A value over 20 000 characters is written to
+16. **The browser remembers where it was, and sleeps when ignored.** Tabs live in
+    `tabs.json` next to the profile (URLs only, up to eight, ignored after a
+    month); cookies live in the profile. Chromium stops after `-idle-timeout` of
+    silence, because an idle browser is ~300 MB plus a renderer per tab, and a
+    start costs about 300 ms.
+17. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 

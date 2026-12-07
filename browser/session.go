@@ -111,6 +111,7 @@ func (s *Session) Exec(code string, timeout time.Duration) ExecResult {
 	if strings.TrimSpace(code) == "" {
 		return ExecResult{OK: false, Error: "code is empty"}
 	}
+	s.b.Touch()
 	if h := s.b.HandoverInfo(); h != nil {
 		return ExecResult{OK: false, Error: handoverRefusal(h)}
 	}

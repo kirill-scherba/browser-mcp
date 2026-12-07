@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the server version, replaced at build time if needed.
-var Version = "0.3.4"
+var Version = "0.3.5"
 
 // ExecArgs are the arguments of browser_exec.
 type ExecArgs struct {
@@ -66,6 +66,9 @@ type Status struct {
 	Profile        string    `json:"profile"`
 	Downloads      string    `json:"downloads"`
 	UptimeSec      int64     `json:"uptime_sec,omitempty"`
+	IdleSec        int64     `json:"idle_sec,omitempty"`
+	IdleTimeout    string    `json:"idle_timeout,omitempty"`
+	RestoredTabs   int       `json:"restored_tabs,omitempty"`
 	DefaultTimeout string    `json:"default_timeout"`
 	Handover       *Handover `json:"handover,omitempty"`
 	Tabs           []TabInfo `json:"tabs"`
@@ -262,6 +265,7 @@ func statusTool(b *Browser, s *Session) server.ServerTool {
 			Profile:        b.Options().ProfileDir,
 			Downloads:      b.Options().DownloadDir,
 			DefaultTimeout: b.Options().DefaultTimeout.String(),
+			IdleTimeout:    b.Options().IdleTimeout.String(),
 			Tabs:           []TabInfo{},
 		}
 		if st.Version == "" {
@@ -269,6 +273,8 @@ func statusTool(b *Browser, s *Session) server.ServerTool {
 		}
 		if b.Running() {
 			st.UptimeSec = int64(time.Since(b.StartedAt()).Seconds())
+			st.IdleSec = int64(b.IdleFor().Seconds())
+			st.RestoredTabs = b.RestoredTabs()
 			for _, t := range b.Tabs() {
 				st.Tabs = append(st.Tabs, TabInfo{ID: t.ID(), URL: t.CachedURL(), Title: t.CachedTitle()})
 			}

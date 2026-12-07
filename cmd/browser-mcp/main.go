@@ -31,6 +31,8 @@ func main() {
 	timeout := flag.Duration("timeout", def.DefaultTimeout, "timeout of one browser operation")
 	readyTimeout := flag.Duration("ready-timeout", def.ReadyTimeout,
 		"how long a navigation waits for the page to become readable")
+	idleTimeout := flag.Duration("idle-timeout", def.IdleTimeout,
+		"stop Chromium after this much silence (0 keeps it running)")
 	liveAddr := flag.String("live-addr", def.LiveAddr,
 		"where the live view listens while a person drives a tab (empty disables it)")
 	httpAddr := flag.String("http", "", "serve Streamable HTTP on this address instead of stdio, e.g. 127.0.0.1:7790")
@@ -65,6 +67,7 @@ func main() {
 		UserAgent:      *userAgent,
 		DefaultTimeout: *timeout,
 		ReadyTimeout:   *readyTimeout,
+		IdleTimeout:    *idleTimeout,
 		LiveAddr:       *liveAddr,
 	}
 

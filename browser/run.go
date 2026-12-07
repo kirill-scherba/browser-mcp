@@ -42,6 +42,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	s := NewSession(b)
 	srv := newMCPServer(b, s, version)
+	go b.watchIdle(ctx)
 
 	srv.AddResource(
 		mcp.NewResource("browser://api", "browser_exec scripting API",

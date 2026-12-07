@@ -76,6 +76,10 @@ drag scrolls the page, the tab strip opens, switches and closes tabs, the addres
 bar navigates, and a text box feeds the soft keyboard into the focused field —
 which is how a password gets typed without ever passing the agent.
 
+Open pages are remembered (`tabs.json` next to the profile) and Chromium stops
+after `-idle-timeout` of silence, so an unused browser does not hold 300 MB: the
+next call starts it again with the same pages and the same logins.
+
 One process for both jobs:
 
 ```

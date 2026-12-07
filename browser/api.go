@@ -18,6 +18,7 @@ import (
 // JSON arguments and returns a JSON-encodable value, which keeps the JS layer
 // free of Go types and makes every operation testable on its own.
 func (s *Session) call(op, tabID string, raw json.RawMessage) (any, error) {
+	s.b.Touch()
 	if strings.TrimSpace(tabID) == "" {
 		tabID = "current"
 	}
@@ -34,6 +35,11 @@ func (s *Session) call(op, tabID string, raw json.RawMessage) (any, error) {
 
 	switch op {
 	case "tabs":
+		if !s.b.Running() {
+			if err := s.b.Start(); err != nil {
+				return nil, err
+			}
+		}
 		out := []map[string]any{}
 		cur := s.b.Current()
 		for _, t := range s.b.Tabs() {

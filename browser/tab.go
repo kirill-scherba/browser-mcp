@@ -101,6 +101,7 @@ func (t *Tab) Navigate(url string) (string, error) {
 
 	note := t.waitReady()
 	_ = t.RefreshTitle()
+	t.b.scheduleSave()
 	return note, nil
 }
 

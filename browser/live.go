@@ -76,6 +76,7 @@ func (b *Browser) HandoverTake(tabID string) (*Handover, error) {
 	}
 	b.handoverMu.Lock()
 	defer b.handoverMu.Unlock()
+	b.Touch()
 
 	if err := b.ensureScreen(); err != nil {
 		return nil, err
@@ -366,6 +367,7 @@ func (ms *ModuleServer) authorized(r *http.Request) bool {
 // page renders the screen. The prefix is the module's public path inside the
 // installation; every relative address resolves against it.
 func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	prefix := strings.TrimRight(r.Header.Get("X-AnyText-Prefix"), "/")
 	if prefix == "" {
 		// Opened directly, not through the installation: resolve relative
@@ -395,6 +397,7 @@ func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	h := ms.b.HandoverInfo()
@@ -418,6 +421,7 @@ func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -453,6 +457,7 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -478,6 +483,7 @@ func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ms *ModuleServer) handleRelease(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -512,6 +518,7 @@ func (ms *ModuleServer) viewport(t *Tab) (int, int) {
 // far away: a request per frame costs a round trip, and at 100 ms per trip the
 // screen updates seven times a second no matter how fast the server is.
 func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -593,6 +600,7 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 
 // handleViewport remembers the size the screen was measured at.
 func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -653,6 +661,7 @@ func (ms *ModuleServer) tabList() []map[string]any {
 
 // handleTabs opens, selects and closes tabs from the screen.
 func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -700,6 +709,7 @@ func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 
 // handleNavigate goes to an address typed in the screen's address bar.
 func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return

@@ -21,9 +21,11 @@ import (
 // It returns the screen's tab.
 func phoneScreen(t *testing.T, a *Session) *Tab {
 	t.Helper()
-	if _, err := a.b.UseScreen("127.0.0.1:0"); err != nil {
+	ms, err := a.b.UseScreen("127.0.0.1:0")
+	if err != nil {
 		t.Fatalf("screen: %v", err)
 	}
+	t.Cleanup(func() { _ = ms.Close() })
 	if _, err := a.b.HandoverTake("current"); err != nil {
 		t.Fatalf("handover: %v", err)
 	}

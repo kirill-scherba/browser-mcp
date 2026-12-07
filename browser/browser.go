@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
@@ -45,6 +46,10 @@ type Options struct {
 	// person. Empty disables the live view. Loopback by default: the page can
 	// drive a logged-in browser, so exposing it is a decision, not a default.
 	LiveAddr string
+	// IdleTimeout stops Chromium after this long without a call or a frame. The
+	// profile and the tabs stay on disk, so the next call wakes the same browser.
+	// Zero keeps it running.
+	IdleTimeout time.Duration
 	// ReadyTimeout bounds the wait for a navigation to reach a usable
 	// document. Exceeding it is a note, not a failure: a page that streams or
 	// long-polls never finishes loading, and the script knows better what it
@@ -74,6 +79,7 @@ func DefaultOptions() Options {
 		WindowSize:     "1440,900",
 		DefaultTimeout: 60 * time.Second,
 		ReadyTimeout:   15 * time.Second,
+		IdleTimeout:    10 * time.Minute,
 		LiveAddr:       "127.0.0.1:0",
 	}
 }
@@ -98,11 +104,18 @@ type Browser struct {
 	version string
 	chrome  string
 	br      *chromedp.Browser
-	// handoverMu guards the tab a person drives, and the live view that shows it.
+	// handoverMu guards the tab a person drives, and the screen that shows it.
 	handoverMu sync.Mutex
 	handover   *Handover
 	screen     *ModuleServer
-	lastErr    error
+
+	// idleAt is the last moment the browser was used; the idle monitor reads it
+	// to put the process to sleep when nobody is around.
+	idleAt   atomic.Int64
+	restored int
+	// saveMu serialises the background writes of the tab list.
+	saveMu  sync.Mutex
+	lastErr error
 }
 
 // New returns a browser that has not started yet.
@@ -112,6 +125,9 @@ func New(opts Options) *Browser {
 	}
 	if opts.ReadyTimeout <= 0 {
 		opts.ReadyTimeout = 15 * time.Second
+	}
+	if opts.IdleTimeout == 0 {
+		opts.IdleTimeout = 10 * time.Minute
 	}
 	if opts.WindowSize == "" {
 		opts.WindowSize = "1440,900"
@@ -193,7 +209,81 @@ func (b *Browser) startLocked() error {
 	if err := b.setDownloadBehaviorLocked(t); err != nil {
 		b.lastErr = err
 	}
+
+	// Put back the pages of the previous run. The profile already carries the
+	// logins; this is only "where was I".
+	urls, current := b.loadTabs()
+	b.restored = 0
+	for i, url := range urls {
+		var tab *Tab
+		if i == 0 {
+			tab = t
+		} else {
+			tab = b.newTabLocked(url)
+			if tab == nil {
+				continue
+			}
+			b.tabs[tab.id] = tab
+			b.order = append(b.order, tab.id)
+		}
+		if i == 0 {
+			if _, err := tab.Navigate(url); err != nil && b.lastErr == nil {
+				b.lastErr = err
+			}
+		}
+		b.restored++
+	}
+	if current >= 0 && current < len(b.order) {
+		b.current = b.order[current]
+	}
+	b.Touch()
 	return nil
+}
+
+// Touch marks the browser as used: it is what keeps the idle monitor from
+// putting a working browser to sleep.
+func (b *Browser) Touch() { b.idleAt.Store(time.Now().UnixNano()) }
+
+// IdleFor is how long the browser has been unused.
+func (b *Browser) IdleFor() time.Duration {
+	last := b.idleAt.Load()
+	if last == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
+}
+
+// watchIdle stops Chromium after a long silence. A browser nobody looks at is
+// 300 MB and a renderer per tab; switching it off costs one start (about 300 ms)
+// and gives the memory back.
+func (b *Browser) watchIdle(ctx context.Context) {
+	timeout := b.opts.IdleTimeout
+	if timeout <= 0 {
+		return
+	}
+	// Ten checks per idle period, but never more often than twice a minute.
+	tick := timeout / 10
+	if tick < 20*time.Millisecond {
+		tick = 20 * time.Millisecond
+	}
+	if tick > 30*time.Second {
+		tick = 30 * time.Second
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !b.Running() || b.HandoverInfo() != nil {
+			continue
+		}
+		if b.IdleFor() >= timeout {
+			b.Stop()
+		}
+	}
 }
 
 // Stop closes Chromium and forgets every tab. The profile on disk stays, so
@@ -208,6 +298,8 @@ func (b *Browser) stopLocked() {
 	if b.cancel == nil {
 		return
 	}
+	// The pages are the one thing worth keeping when the process goes away.
+	b.saveTabsLocked()
 	for _, t := range b.tabs {
 		t.close()
 	}
@@ -215,10 +307,6 @@ func (b *Browser) stopLocked() {
 	b.order = nil
 	b.current = ""
 	b.base = nil
-	if b.screen != nil {
-		_ = b.screen.Close()
-		b.screen = nil
-	}
 
 	var proc *os.Process
 	if b.br != nil {
@@ -367,6 +455,9 @@ func (b *Browser) CloseTab(id string) error {
 			b.current = b.order[len(b.order)-1]
 		}
 	}
+	b.mu.Unlock()
+	b.saveTabs()
+	b.mu.Lock()
 	return nil
 }
 
@@ -378,6 +469,9 @@ func (b *Browser) SelectTab(id string) error {
 		return fmt.Errorf("no such tab: %s", id)
 	}
 	b.current = id
+	b.mu.Unlock()
+	b.saveTabs()
+	b.mu.Lock()
 	return nil
 }
 
