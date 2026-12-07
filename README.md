@@ -107,11 +107,17 @@ supervise or forget.
 
 ## Install in AnyText
 
-1. AnyText → Настройки → MCP → «Доступные серверы» → **Browser** → «Установить».
+This repository publishes an **AnyText module**, not an MCP server from the MCP
+catalogue: the installation starts the process itself, proxies its screen, and
+registers its `/mcp` for the agent. One process, one browser, one profile — a
+second copy installed as an MCP server would fight the first over the profile.
+
+1. AnyText → Модули → «Доступные» → **Браузер** → «Установить»
+   (catalogue: `kirill-scherba/matrica-modules-dist`).
 2. Install Chromium if the machine has none. Any Chromium-based browser will do:
    on Windows Microsoft Edge is always present.
-3. Tools: `browser_exec`, `browser_help`, `browser_status`, `browser_restart`,
-   `js_reset`.
+3. The agent gets the tools of the module: `browser_exec`, `browser_handover`,
+   `browser_help`, `browser_status`, `browser_restart`, `js_reset`.
 
 The profile lives in `~/.config/browser-mcp/profile` (Linux) or
 `%AppData%\browser-mcp\profile` (Windows): cookies and logins survive a restart

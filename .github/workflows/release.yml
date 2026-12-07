@@ -1,8 +1,12 @@
-# Release: a tag builds the server for both platforms and attaches the archives to a GitHub release.
+# Release: a tag builds the module for five platforms and attaches the binaries to a GitHub release.
 #
-# Both builds are static and cross-compiled on Linux: the JavaScript engine (goja), CDP (chromedp) and
-# the arguments layer (toolargs) are pure Go, so no cgo, no MinGW and no dependency on a particular OS
-# runner. Chromium is not bundled: it is found on the target machine at run time.
+# This repository publishes an AnyText module, not an MCP server from the MCP catalogue: the
+# installation starts the process itself and proxies its screen, so the catalogue of modules is the
+# channel (matrica-modules-dist). Asset names follow that catalogue's convention:
+# `<binary>-<platform>` with `.exe` for Windows, and a `.sha256` next to each.
+#
+# Everything is pure Go (goja, chromedp, toolargs), so no cgo, no MinGW, no OS-specific runner.
+# Chromium is not bundled: it is found on the target machine at run time.
 name: release
 
 on:
@@ -21,16 +25,35 @@ jobs:
         include:
           - platform: linux-amd64
             goos: linux
-            binary: browser-mcp
+            goarch: amd64
+          - platform: linux-arm64
+            goos: linux
+            goarch: arm64
           - platform: windows-amd64
             goos: windows
-            binary: browser-mcp.exe
+            goarch: amd64
+          - platform: darwin-amd64
+            goos: darwin
+            goarch: amd64
+          - platform: darwin-arm64
+            goos: darwin
+            goarch: arm64
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: The tag is the version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          declared="$(grep -o 'var Version = "[^"]*"' browser/tools.go | head -1 | cut -d'"' -f2)"
+          if [ "$tag" != "$declared" ]; then
+            echo "the tag is $tag, but the binary declares $declared" >&2
+            exit 1
+          fi
 
       - name: Vet and unit test
         run: |
@@ -42,20 +65,19 @@ jobs:
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
-          GOARCH: amd64
+          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          go build -trimpath -ldflags "-s -w" -o "${{ matrix.binary }}" ./cmd/browser-mcp
-          zip="browser-mcp_${tag}_${{ matrix.platform }}.zip"
-          zip -q "$zip" "${{ matrix.binary }}" LICENSE README.md
-          sha256sum "$zip" > "$zip.sha256"
-          cat "$zip.sha256"
-          echo "ZIP=$zip" >> "$GITHUB_ENV"
+          name="browser-mcp-${{ matrix.platform }}"
+          if [ "${{ matrix.goos }}" = "windows" ]; then name="$name.exe"; fi
+          go build -trimpath -ldflags "-s -w" -o "$name" ./cmd/browser-mcp
+          sha256sum "$name" > "$name.sha256"
+          cat "$name.sha256"
+          echo "ASSET=$name" >> "$GITHUB_ENV"
 
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ${{ env.ZIP }}
-            ${{ env.ZIP }}.sha256
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
