@@ -568,6 +568,10 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ms.applyViewport(tab)
 	lastWrite := time.Now()
+	// Windows the page opens while a person is driving it (a Google sign-in does)
+	// are part of the job: keep the list of tabs equal to what the browser has.
+	_ = ms.b.SyncTargets()
+	lastSync := time.Now()
 	// The pace follows the page: a page that changes is captured often, a quiet
 	// one rarely. A stream that captures forty times a second at a still picture
 	// burns a core for nothing, and one that captures slowly feels stuck while a
@@ -602,6 +606,14 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		vw, vh := ms.vw, ms.vh
 		ms.vpMu.Unlock()
+
+		if time.Since(lastSync) > 2*time.Second {
+			_ = ms.b.SyncTargets()
+			lastSync = time.Now()
+			if t, _, ok := ms.current(); ok {
+				tab = t
+			}
+		}
 
 		if changed {
 			quiet = 0
