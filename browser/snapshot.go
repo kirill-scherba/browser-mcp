@@ -12,6 +12,8 @@ import (
 
 	"github.com/chromedp/cdproto/accessibility"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/dom"
+	"github.com/chromedp/cdproto/runtime"
 )
 
 // SnapshotOptions tunes what the accessibility snapshot shows.
@@ -356,4 +358,64 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "…"
+}
+
+// axNode is one node of the accessibility tree, as much of it as the sign-in
+// detection and the snapshot need.
+type axNode struct {
+	role    string
+	name    string
+	backend cdp.BackendNodeID
+	ignored bool
+}
+
+// axNodes reads the accessibility tree of the frame the calls work in.
+func (t *Tab) axNodes() ([]axNode, error) {
+	var nodes []*accessibility.Node
+	err := t.run(func(ctx context.Context) error {
+		if err := accessibility.Enable().Do(ctx); err != nil {
+			return err
+		}
+		req := accessibility.GetFullAXTree()
+		if frame := t.ActiveFrame(); frame != "" {
+			req = req.WithFrameID(cdp.FrameID(frame))
+		}
+		var err error
+		nodes, err = req.Do(ctx)
+		return err
+	}, t.b.opts.DefaultTimeout)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]axNode, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, axNode{
+			role:    axString(n.Role),
+			name:    strings.TrimSpace(axString(n.Name)),
+			backend: n.BackendDOMNodeID,
+			ignored: n.Ignored,
+		})
+	}
+	return out, nil
+}
+
+// isPasswordNode asks the DOM whether a field hides what is typed into it.
+func (t *Tab) isPasswordNode(backend cdp.BackendNodeID) bool {
+	var yes bool
+	err := t.run(func(ctx context.Context) error {
+		obj, err := dom.ResolveNode().WithBackendNodeID(backend).Do(ctx)
+		if err != nil {
+			return err
+		}
+		res, _, err := runtime.CallFunctionOn(`function(){ return !!(this.type && String(this.type).toLowerCase() === 'password') }`).
+			WithObjectID(obj.ObjectID).Do(ctx)
+		if err != nil {
+			return err
+		}
+		if res.Value != nil {
+			_ = json.Unmarshal(res.Value, &yes)
+		}
+		return nil
+	}, t.b.opts.DefaultTimeout)
+	return err == nil && yes
 }

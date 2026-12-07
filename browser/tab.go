@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -45,6 +46,11 @@ type Tab struct {
 
 	respMu    sync.Mutex
 	responses []ResponseInfo
+
+	// Chrome's screencast of this tab, when somebody is watching it.
+	castMu   sync.Mutex
+	castOn   bool
+	castSeen atomic.Int64
 
 	dialogMu     sync.Mutex
 	dialogs      []DialogInfo
@@ -275,9 +281,18 @@ func (t *Tab) CachedTitle() string {
 	return t.title
 }
 
-// RefreshTitle updates the cached title without failing.
+// RefreshTitle reads the title of the page into the cache. The value has to be
+// kept: a tab strip that shows the title of the last page for every tab is what
+// a discarded result looks like (07.12.2026).
 func (t *Tab) RefreshTitle() error {
-	return t.Evaluate("document.title", nil)
+	var out string
+	if err := t.Evaluate("document.title", &out); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.title = out
+	t.mu.Unlock()
+	return nil
 }
 
 // Evaluate runs JavaScript in the page and decodes the result into out. The

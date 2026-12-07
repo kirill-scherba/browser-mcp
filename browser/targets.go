@@ -41,6 +41,19 @@ func (b *Browser) SyncTargets() error {
 		}
 		live[info.TargetID] = true
 		if b.hasTargetLocked(info.TargetID) {
+			// Chrome knows the address and the title of every page it has, and it
+			// knows them without being asked to run a script: one list call keeps
+			// the tab strip right for tabs nobody is talking to (07.12.2026).
+			if tab := b.tabByTargetLocked(info.TargetID); tab != nil {
+				tab.mu.Lock()
+				if info.URL != "" {
+					tab.url = info.URL
+				}
+				if info.Title != "" {
+					tab.title = info.Title
+				}
+				tab.mu.Unlock()
+			}
 			continue
 		}
 		if err := b.attachTargetLocked(info); err != nil {
@@ -65,6 +78,16 @@ func (b *Browser) SyncTargets() error {
 					b.current = b.order[len(b.order)-1]
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// tabByTargetLocked finds a tab by its CDP target with the browser lock held.
+func (b *Browser) tabByTargetLocked(id target.ID) *Tab {
+	for _, t := range b.tabs {
+		if t.target == id {
+			return t
 		}
 	}
 	return nil

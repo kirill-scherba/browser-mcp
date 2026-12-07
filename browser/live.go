@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"html"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -113,6 +114,7 @@ func (b *Browser) HandoverRelease() (string, error) {
 	if b.screen != nil {
 		// The page was reflowed to the phone; the agent continues from the
 		// desktop layout, and the snapshot describes what it will actually see.
+		b.screen.stopScreencast()
 		b.screen.ClearViewport()
 		b.screen.setTab(nil)
 	}
@@ -231,10 +233,30 @@ type ModuleServer struct {
 	vw, vh   int
 	vpAt     time.Time
 
-	// The stream pushes a frame only when the picture changed, and always after
-	// an input event, so a click is answered at once even if the page is idle.
-	pushedHash uint32
-	forcePush  bool
+	// Chrome's screencast is the picture source of the stream: it draws a frame
+	// only when the page repainted, so nothing is captured or encoded while the
+	// page stands still (07.12.2026). castMu guards castTab and the sink; a
+	// watcher is one open stream, and the last one to leave stops the screencast.
+	castMu   sync.Mutex
+	castTab  *Tab
+	sink     *frameSink
+	watchers atomic.Int64
+
+	// Counters: what the screen is actually asked for. Guessing about load from a
+	// person's "it is slow" is how a frame rate gets fixed by lowering a number
+	// that was not the problem (07.12.2026).
+	requests atomic.Int64
+	frames   atomic.Int64
+	// polls is how often the window asked for a picture one at a time, which is
+	// the slow path it takes when the stream is not flowing. A screen that polls
+	// while nobody forces it is a bug, and it has to be visible in a number
+	// (07.12.2026).
+	polls atomic.Int64
+	// clientVersion is what the page in a person's window says about itself.
+	clientVersion atomic.Value
+	lastReport    atomic.Value
+	clientDrawn   atomic.Value
+	clientMode    atomic.Value
 
 	// screenAt is the last moment a person did anything on the screen. A
 	// handover nobody touches is released by the idle monitor: leaving the agent
@@ -303,6 +325,33 @@ func (ms *ModuleServer) MountMCP(h http.Handler) {
 }
 
 func (ms *ModuleServer) routes() {
+	ms.mux.HandleFunc("GET /api/hello", func(w http.ResponseWriter, r *http.Request) {
+		if v := r.URL.Query().Get("v"); v != "" {
+			ms.clientVersion.Store(v)
+		}
+		if d := r.URL.Query().Get("d"); d != "" {
+			ms.clientDrawn.Store(d)
+		}
+		if m := r.URL.Query().Get("m"); m != "" {
+			ms.clientMode.Store(m)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ms.mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"requests":   ms.requests.Load(),
+			"frames":     ms.frames.Load(),
+			"polls":      ms.polls.Load(),
+			"watchers":   ms.watchers.Load(),
+			"screencast": ms.castTab != nil,
+			"version":    Version,
+			"client":     fmt.Sprint(ms.clientVersion.Load()),
+			"drawn":      fmt.Sprint(ms.clientDrawn.Load()),
+			"mode":       fmt.Sprint(ms.clientMode.Load()),
+			"report":     fmt.Sprint(ms.lastReport.Load()),
+		})
+	})
 	ms.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": Version})
@@ -312,6 +361,9 @@ func (ms *ModuleServer) routes() {
 	ms.mux.HandleFunc("GET /ui/{$}", ms.page)
 	ms.mux.HandleFunc("GET /api/state", ms.state)
 	ms.mux.HandleFunc("GET /api/frame", ms.frame)
+	ms.mux.HandleFunc("POST /api/report", ms.handleReport)
+	ms.mux.HandleFunc("GET /api/login", ms.handleLoginForm)
+	ms.mux.HandleFunc("POST /api/login", ms.handleLoginSubmit)
 	ms.mux.HandleFunc("POST /api/input", ms.handleInput)
 	ms.mux.HandleFunc("POST /api/release", ms.handleRelease)
 	ms.mux.HandleFunc("GET /api/tabs", ms.handleTabs)
@@ -388,6 +440,9 @@ func (ms *ModuleServer) authorized(r *http.Request) bool {
 func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	prefix := strings.TrimRight(r.Header.Get("X-AnyText-Prefix"), "/")
 	if prefix == "" {
 		// Opened directly, not through the installation: resolve relative
@@ -419,6 +474,7 @@ func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
 func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	h := ms.b.HandoverInfo()
@@ -429,8 +485,10 @@ func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 	tab, _, _ := ms.current()
 	ms.applyViewport(tab)
 	vw, vh := ms.viewport(tab)
+	_, token, _ := ms.current()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"handover": true,
+		"token":    token,
 		"tab":      h.TabID,
 		"url":      h.URL,
 		"title":    h.Title,
@@ -438,12 +496,16 @@ func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 		"vw":       vw,
 		"vh":       vh,
 		"tabs":     ms.tabList(),
+		"login":    loginSummary(tab),
+		"version":  Version,
 	})
 }
 
 func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
+	ms.polls.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -454,7 +516,7 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ms.applyViewport(tab)
-	quality := int64(55)
+	quality := int64(45)
 	if q := r.URL.Query().Get("q"); q != "" {
 		if n, err := strconv.Atoi(q); err == nil && n >= 20 && n <= 90 {
 			quality = int64(n)
@@ -466,21 +528,109 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vw, vh := ms.viewport(tab)
+	// The same picture is not sent twice: a client that asks for a frame every
+	// quarter of a second must not decode a picture that has not changed
+	// (07.12.2026).
+	sum := crc32.ChecksumIEEE(shot)
+	have, _ := strconv.ParseUint(r.URL.Query().Get("have"), 10, 32)
+	var scroll []float64
+	if err := tab.Evaluate("[window.scrollY || 0, document.documentElement.scrollHeight || 0]", &scroll); err != nil || len(scroll) != 2 {
+		scroll = []float64{0, 0}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"jpeg": base64.StdEncoding.EncodeToString(shot),
-		"vw":   vw,
-		"vh":   vh,
-		"url":  tab.CachedURL(),
-		"w":    vw,
-		"h":    vh,
-	})
+	out := map[string]any{
+		"vw":  vw,
+		"vh":  vh,
+		"url": tab.CachedURL(),
+		"w":   vw,
+		"h":   vh,
+		"sy":  scroll[0],
+		"sh":  scroll[1],
+	}
+	// The client says which picture it already has. Remembering that on the
+	// server was a mistake: a window that failed to draw the picture it was sent
+	// then got "not changed" for the rest of the session and stayed white
+	// (07.12.2026).
+	out["hash"] = sum
+	if uint32(have) != sum {
+		out["jpeg"] = base64.StdEncoding.EncodeToString(shot)
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// handleLoginForm tells the window which fields a sign-in needs.
+func (ms *ModuleServer) handleLoginForm(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
+	ms.markScreen()
+	ms.requests.Add(1)
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	tab, _, _ := ms.current()
+	if tab == nil {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	form, err := tab.DetectLoginForm()
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"found": false})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"found": true, "form": form})
+}
+
+// handleLoginSubmit puts the credentials into the page. They are never logged,
+// never stored and never sent anywhere else: they go straight into the fields
+// the person is looking at (07.12.2026).
+func (ms *ModuleServer) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
+	ms.markScreen()
+	ms.requests.Add(1)
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	tab, _, _ := ms.current()
+	if tab == nil {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	var in struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Submit   bool   `json:"submit"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<13)).Decode(&in); err != nil {
+		http.Error(w, "bad credentials: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	form, err := tab.DetectLoginForm()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err := tab.FillLogin(form, in.Email, in.Password); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if in.Submit && form.Submit != "" {
+		if err := tab.Click(Selector{Ref: form.Submit}, ClickOptions{}); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -499,15 +649,13 @@ func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	ms.vpMu.Lock()
-	ms.forcePush = true
-	ms.vpMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (ms *ModuleServer) handleRelease(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -544,6 +692,7 @@ func (ms *ModuleServer) viewport(t *Tab) (int, int) {
 func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -567,63 +716,58 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	ms.applyViewport(tab)
-	lastWrite := time.Now()
+	// The last watcher to leave stops the screencast: a browser that draws frames
+	// for nobody is a core spent for nothing.
+	ms.watchers.Add(1)
+	defer func() {
+		if ms.watchers.Add(-1) == 0 {
+			ms.stopScreencast()
+		}
+	}()
+	sink := ms.startScreencast(tab)
+	if sink == nil {
+		// Chrome's screencast is not available: the screen falls back to taking
+		// pictures at a pace, which is the old way and still works.
+		sink = newFrameSink()
+		go ms.pollFrames(tab, sink)
+	}
+
 	// Windows the page opens while a person is driving it (a Google sign-in does)
 	// are part of the job: keep the list of tabs equal to what the browser has.
 	_ = ms.b.SyncTargets()
 	lastSync := time.Now()
-	// The pace follows the page: a page that changes is captured often, a quiet
-	// one rarely. A stream that captures forty times a second at a still picture
-	// burns a core for nothing, and one that captures slowly feels stuck while a
-	// person scrolls.
-	const active, idle = 100 * time.Millisecond, 300 * time.Millisecond
-	interval := active
-	quiet := 0
-	for {
-		select {
-		case <-r.Context().Done():
+	lastAt := time.Time{}
+	lastWrite := time.Now()
+
+	for r.Context().Err() == nil {
+		t, _, ok := ms.current()
+		if !ok || t == nil {
 			return
-		case <-time.After(interval):
 		}
-		if t, _, ok := ms.current(); !ok || t == nil {
-			return
-		} else if t != tab {
+		if t != tab {
 			tab = t
 			ms.applyViewport(tab)
-		}
-
-		shot, err := tab.FrameJPEG(55)
-		if err != nil {
+			if next := ms.startScreencast(tab); next != nil {
+				sink = next
+			}
+			lastAt = time.Now()
 			continue
 		}
-		sum := crc32.ChecksumIEEE(shot)
 
-		ms.vpMu.Lock()
-		changed := sum != ms.pushedHash || ms.forcePush
-		if changed {
-			ms.pushedHash = sum
-			ms.forcePush = false
-		}
-		vw, vh := ms.vw, ms.vh
-		ms.vpMu.Unlock()
-
-		if time.Since(lastSync) > 2*time.Second {
-			_ = ms.b.SyncTargets()
-			lastSync = time.Now()
-			if t, _, ok := ms.current(); ok {
-				tab = t
-			}
-		}
-
-		if changed {
-			quiet = 0
-			interval = active
-		} else {
-			quiet++
-			if quiet > 5 {
-				interval = idle
+		// The wait is on the picture itself, not on a clock: a frame is sent the
+		// moment Chrome has drawn it, and a page that stands still sends nothing
+		// at all (07.12.2026).
+		shot, at := sink.next(lastAt, 500*time.Millisecond)
+		if shot == nil {
+			if time.Since(lastSync) > 2*time.Second {
+				_ = ms.b.SyncTargets()
+				lastSync = time.Now()
 			}
 			if time.Since(lastWrite) > 3*time.Second {
+				// An open screen is a person at the screen: the idle monitor must not
+				// take the browser away while somebody is looking at it.
+				ms.b.Touch()
+				ms.markScreen()
 				if _, err := w.Write([]byte(": alive\n\n")); err != nil {
 					return
 				}
@@ -632,27 +776,145 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		payload, err := json.Marshal(map[string]any{
-			"jpeg": base64.StdEncoding.EncodeToString(shot),
-			"vw":   vw,
-			"vh":   vh,
-			"url":  tab.CachedURL(),
-		})
-		if err != nil {
+		lastAt = at
+		payload, ok := ms.framePayload(tab, shot)
+		if !ok {
 			continue
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
 			return
 		}
 		flusher.Flush()
+		ms.frames.Add(1)
 		lastWrite = time.Now()
 	}
+}
+
+// framePayload is one frame as the window receives it: the picture, the size it
+// was measured at, the address and where the page is scrolled to.
+func (ms *ModuleServer) framePayload(tab *Tab, shot []byte) ([]byte, bool) {
+	vw, vh := ms.viewport(tab)
+	// The position of the page goes with the picture: the window draws the site's
+	// scrollbar, and a stream without it looked like a screenshot with no
+	// scrolling at all.
+	var scroll []float64
+	if err := tab.Evaluate("[window.scrollY || 0, document.documentElement.scrollHeight || 0]", &scroll); err != nil || len(scroll) != 2 {
+		scroll = []float64{0, 0}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jpeg": base64.StdEncoding.EncodeToString(shot),
+		"vw":   vw,
+		"vh":   vh,
+		"url":  tab.CachedURL(),
+		"sy":   scroll[0],
+		"sh":   scroll[1],
+	})
+	if err != nil {
+		return nil, false
+	}
+	return payload, true
+}
+
+// pollFrames is the old picture loop: it captures at a pace and feeds the sink.
+// It is used only when Chrome refuses to screencast.
+func (ms *ModuleServer) pollFrames(tab *Tab, sink *frameSink) {
+	const active, idle = 100 * time.Millisecond, 300 * time.Millisecond
+	interval := active
+	quiet := 0
+	for ms.watchers.Load() > 0 {
+		time.Sleep(interval)
+		shot, err := tab.FrameJPEG(45)
+		if err != nil {
+			continue
+		}
+		before := quiet
+		if len(shot) > 0 {
+			sink.put(shot)
+			quiet = 0
+		} else {
+			quiet++
+		}
+		if quiet > 5 && before > 5 {
+			interval = idle
+		}
+	}
+}
+
+// startScreencast makes the tab draw frames into the screen's sink.
+func (ms *ModuleServer) startScreencast(tab *Tab) *frameSink {
+	ms.castMu.Lock()
+	defer ms.castMu.Unlock()
+	if ms.sink == nil {
+		ms.sink = newFrameSink()
+	}
+	if ms.castTab == tab && ms.castTab != nil {
+		return ms.sink
+	}
+	if ms.castTab != nil {
+		ms.castTab.stopScreencast()
+	}
+	if err := tab.startScreencast(ms.sink); err != nil {
+		log.Printf("screen: screencast is not available (%v), falling back to captures", err)
+		ms.castTab = nil
+		return nil
+	}
+	ms.castTab = tab
+	return ms.sink
+}
+
+// stopScreencast stops the frames of the watched tab.
+func (ms *ModuleServer) stopScreencast() {
+	ms.castMu.Lock()
+	defer ms.castMu.Unlock()
+	if ms.castTab != nil {
+		ms.castTab.stopScreencast()
+		ms.castTab = nil
+	}
+}
+
+// handleReport takes what the page in a person's window says about itself. A white screen far
+// away through a relay cannot be looked at, so the page has to be able to complain (07.12.2026).
+func (ms *ModuleServer) handleReport(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
+	var in struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	text := fmt.Sprintf("%s %s", time.Now().Format("15:04:05"), strings.TrimSpace(in.Text))
+	if len(text) > 400 {
+		text = text[:400]
+	}
+	log.Printf("screen report: %s", text)
+	ms.lastReport.Store(text)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// loginSummary describes the sign-in fields of the page the person is looking at, and does nothing
+// at all when the page has no password field: walking the accessibility tree of every page every
+// ten seconds was a hidden cost of the screen (07.12.2026).
+func loginSummary(t *Tab) map[string]any {
+	if t == nil {
+		return nil
+	}
+	var has bool
+	if err := t.Evaluate("!!document.querySelector('input[type=password]')", &has); err != nil || !has {
+		return nil
+	}
+	form, err := t.DetectLoginForm()
+	if err != nil {
+		return nil
+	}
+	return map[string]any{"email": form.Email, "password": form.Password, "submit": form.Submit, "site": form.Site}
 }
 
 // handleViewport remembers the size the screen was measured at.
 func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -715,6 +977,7 @@ func (ms *ModuleServer) tabList() []map[string]any {
 func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -764,6 +1027,7 @@ func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
 	ms.markScreen()
+	ms.requests.Add(1)
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -823,16 +1087,43 @@ func (t *Tab) ClearViewport() error {
 	}, 20*time.Second)
 }
 
+// frameMaxWidth is how wide a frame may be. The page is drawn at this width and
+// the window scales it to its own size, so the number is a trade between sharp
+// text and the work of decoding a picture. It was 640 while every frame was
+// captured and encoded on a clock; now Chrome sends a frame only when the page
+// changed, and a bigger picture costs nothing on a still screen. The width is the
+// owner's balance of sharp text and a light frame: 720, then 840 (07.12.2026).
+// The page keeps its own size: coordinates are unaffected.
+const frameMaxWidth = 840
+
 // FrameJPEG captures the viewport as a JPEG. A screenshot per frame is cheaper
 // to reason about than a screencast: no session, no acknowledgement, no stale
 // last frame, and it goes through any proxy that can pass a JSON response.
 func (t *Tab) FrameJPEG(quality int64) ([]byte, error) {
 	var buf []byte
 	err := t.run(func(ctx context.Context) error {
+		_, _, _, vp, _, _, err := page.GetLayoutMetrics().Do(ctx)
+		if err != nil {
+			return err
+		}
+		// The clip is in document coordinates, so it has to start where the page is scrolled to:
+		// a clip at the origin of a scrolled page is empty ground above the content, and the screen
+		// showed a black rectangle instead of the site (07.12.2026).
+		var scroll []float64
+		if err := t.Evaluate("[window.scrollX || 0, window.scrollY || 0]", &scroll); err != nil || len(scroll) != 2 {
+			scroll = []float64{0, 0}
+		}
+		scale := 1.0
+		if vp.ClientWidth > frameMaxWidth {
+			scale = float64(frameMaxWidth) / float64(vp.ClientWidth)
+		}
 		shot, err := page.CaptureScreenshot().
 			WithFormat(page.CaptureScreenshotFormatJpeg).
 			WithQuality(quality).
 			WithOptimizeForSpeed(true).
+			WithFromSurface(true).
+			WithCaptureBeyondViewport(true).
+			WithClip(&page.Viewport{X: scroll[0], Y: scroll[1], Width: float64(vp.ClientWidth), Height: float64(vp.ClientHeight), Scale: scale}).
 			Do(ctx)
 		if err != nil {
 			return err
