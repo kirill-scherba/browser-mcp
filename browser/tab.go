@@ -29,14 +29,35 @@ type Tab struct {
 	cancel context.CancelFunc
 	target target.ID
 
-	mu     sync.Mutex
-	refs   map[string]cdp.BackendNodeID
-	refSeq int
-	url    string
-	title  string
+	mu       sync.Mutex
+	refs     map[string]cdp.BackendNodeID
+	refSeq   int
+	lastSnap string
+
+	// The frame the calls work in: 0 means the page itself.
+	frameCtxID runtime.ExecutionContextID
+	frameID    string
+	url        string
+	title      string
 
 	consoleMu sync.Mutex
 	console   []ConsoleEntry
+
+	respMu    sync.Mutex
+	responses []ResponseInfo
+
+	dialogMu     sync.Mutex
+	dialogs      []DialogInfo
+	dialogPolicy string // "", "accept" or "dismiss"
+	dialogText   string // answer for prompt() when accepting
+}
+
+// DialogInfo is one alert, confirm or prompt the page opened.
+type DialogInfo struct {
+	Type    string `json:"type"` // alert, confirm, prompt, beforeunload
+	Message string `json:"message"`
+	Action  string `json:"action"`           // accepted or dismissed
+	Answer  string `json:"answer,omitempty"` // what prompt() got, when accepted
 }
 
 // ConsoleEntry is one console record of the page.
@@ -270,11 +291,28 @@ func (t *Tab) Evaluate(expr string, out any) error {
 	}, t.b.opts.DefaultTimeout)
 }
 
-// EvalValue runs JavaScript and returns the decoded value.
+// EvalValue runs JavaScript and returns the decoded value, in the frame the
+// calls currently work in.
 func (t *Tab) EvalValue(expr string) (any, error) {
 	var out any
 	err := t.run(func(ctx context.Context) error {
-		return chromedp.Evaluate(expr, &out).Do(ctx)
+		t.mu.Lock()
+		ctxID := t.frameCtxID
+		t.mu.Unlock()
+		if ctxID == 0 {
+			return chromedp.Evaluate(expr, &out).Do(ctx)
+		}
+		res, exc, err := runtime.Evaluate(expr).WithContextID(ctxID).Do(ctx)
+		if err != nil {
+			return err
+		}
+		if exc != nil {
+			return fmt.Errorf("%s", exc.Text)
+		}
+		if res.Value != nil {
+			return json.Unmarshal(res.Value, &out)
+		}
+		return nil
 	}, t.b.opts.DefaultTimeout)
 	return out, err
 }
@@ -309,9 +347,105 @@ func (t *Tab) attachConsole() {
 		}
 		t.consoleMu.Unlock()
 	})
+	chromedp.ListenTarget(t.ctx, func(ev any) {
+		opening, ok := ev.(*page.EventJavascriptDialogOpening)
+		if !ok {
+			return
+		}
+		// The dialog blocks the renderer: every call on the tab waits until it is
+		// answered, so it is answered at once and recorded for the script.
+		go t.answerDialog(string(opening.Type), opening.Message)
+	})
 	_ = t.run(func(ctx context.Context) error {
+		if err := page.Enable().Do(ctx); err != nil {
+			return err
+		}
 		return runtime.Enable().Do(ctx)
 	}, 10*time.Second)
+	t.collectResponses()
+}
+
+// SetDialogPolicy decides how dialogs are answered: "accept", "dismiss", or ""
+// for the default (accept alerts, dismiss confirm and prompt).
+func (t *Tab) SetDialogPolicy(policy string) {
+	t.dialogMu.Lock()
+	t.dialogPolicy = policy
+	t.dialogMu.Unlock()
+}
+
+// SetDialogText is the answer given to prompt() when the dialog is accepted.
+func (t *Tab) SetDialogText(text string) {
+	t.dialogMu.Lock()
+	t.dialogText = text
+	t.dialogMu.Unlock()
+}
+
+// Dialogs returns what the page asked and how it was answered.
+func (t *Tab) Dialogs() []DialogInfo {
+	t.dialogMu.Lock()
+	defer t.dialogMu.Unlock()
+	out := make([]DialogInfo, len(t.dialogs))
+	copy(out, t.dialogs)
+	return out
+}
+
+// ClearDialogs forgets the recorded dialogs.
+func (t *Tab) ClearDialogs() {
+	t.dialogMu.Lock()
+	t.dialogs = nil
+	t.dialogMu.Unlock()
+}
+
+// answerDialog settles a dialog the page opened.
+func (t *Tab) answerDialog(kind string, message string) {
+	t.dialogMu.Lock()
+	policy := t.dialogPolicy
+	text := t.dialogText
+	t.dialogMu.Unlock()
+
+	accept := false
+	switch policy {
+	case "accept":
+		accept = true
+	case "dismiss":
+		accept = false
+	default:
+		// An alert only informs, so accepting it changes nothing; a confirm or a
+		// prompt asks for consent, and consent is not granted on someone's behalf.
+		accept = kind == "alert"
+	}
+
+	err := t.run(func(ctx context.Context) error {
+		p := page.HandleJavaScriptDialog(accept)
+		if accept && kind == "prompt" && text != "" {
+			p = p.WithPromptText(text)
+		}
+		return p.Do(ctx)
+	}, 10*time.Second)
+
+	info := DialogInfo{Type: kind, Message: message, Action: "dismissed"}
+	if accept {
+		info.Action = "accepted"
+		if kind == "prompt" && text != "" {
+			info.Answer = text
+		}
+	}
+	if err != nil {
+		info.Action = "failed: " + err.Error()
+	}
+	t.dialogMu.Lock()
+	t.dialogs = append(t.dialogs, info)
+	if len(t.dialogs) > 50 {
+		t.dialogs = t.dialogs[len(t.dialogs)-50:]
+	}
+	t.dialogMu.Unlock()
+}
+
+// ActiveFrame is the frame the calls work in, as a CDP id ("" for the page).
+func (t *Tab) ActiveFrame() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.frameID
 }
 
 // Console returns the console records seen since the last drain.

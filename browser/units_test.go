@@ -66,6 +66,18 @@ func TestHelpSections(t *testing.T) {
 	}
 }
 
+func TestEveryHelpTopicResolves(t *testing.T) {
+	topics := helpTopics()
+	if len(topics) < 10 {
+		t.Fatalf("the cheat sheet has only %d sections: %v", len(topics), topics)
+	}
+	for _, topic := range topics {
+		if _, ok := helpSection(topic); !ok {
+			t.Fatalf("section %q is advertised but does not resolve", topic)
+		}
+	}
+}
+
 func TestDesktopUserAgent(t *testing.T) {
 	ua := desktopUserAgent("HeadlessChrome/156.0.8078.79")
 	if strings.Contains(ua, "Headless") {

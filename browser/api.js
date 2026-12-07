@@ -62,11 +62,30 @@
     return invoke("press", this.id, { key: key });
   };
   Tab.prototype.scroll = function (target, dy) {
+    // Three shapes, because all three are written by hand: scroll(400),
+    // scroll("e12"), scroll({target: "e12", dy: 300}).
     if (typeof target === "number") {
       return invoke("scroll", this.id, { dy: target });
     }
+    if (target && typeof target === "object" && !isSelectorKey(target)) {
+      return invoke("scroll", this.id, {
+        target: target.target === undefined ? null : target.target,
+        dy: target.dy || 0,
+        dx: target.dx || 0
+      });
+    }
     return invoke("scroll", this.id, { target: target, dy: dy || 0 });
   };
+
+  // isSelectorKey tells a selector object {role, css, text…} from an options
+  // object {target, dy, dx}.
+  function isSelectorKey(o) {
+    var keys = ["ref", "css", "role", "name", "text", "label", "placeholder", "testid", "xpath"];
+    for (var i = 0; i < keys.length; i++) {
+      if (o[keys[i]] !== undefined) return true;
+    }
+    return false;
+  }
   Tab.prototype.select = function (target, values) {
     return invoke("select", this.id, {
       target: target,
@@ -120,6 +139,88 @@
     return write === undefined ? invoke("clipboard", this.id, {})
       : invoke("clipboard", this.id, { write: String(write) });
   };
+  // dialogs() shows what the page asked and how it was answered. A confirm or a
+  // prompt is dismissed unless a policy says otherwise: consent is not given on
+  // someone's behalf.
+  Tab.prototype.dialogs = function (opts) {
+    return invoke("dialogs", this.id, opts || {});
+  };
+  Tab.prototype.dialogPolicy = function (policy, text) {
+    return invoke("dialogs", this.id, { policy: policy, text: text === undefined ? "" : String(text) });
+  };
+
+  // frames() lists them, frame({index|url|name}) makes the following calls work
+  // inside one, mainFrame() comes back.
+  Tab.prototype.frames = function () {
+    return invoke("frames", this.id, {});
+  };
+  Tab.prototype.frame = function (sel) {
+    if (sel === undefined || sel === null || sel === "main") {
+      return invoke("frame", this.id, { main: true });
+    }
+    if (typeof sel === "number") {
+      return invoke("frame", this.id, { index: sel });
+    }
+    if (typeof sel === "string") {
+      return invoke("frame", this.id, { url: sel });
+    }
+    return invoke("frame", this.id, sel);
+  };
+  Tab.prototype.mainFrame = function () {
+    return invoke("frame", this.id, { main: true });
+  };
+
+  Tab.prototype.upload = function (target, paths) {
+    return invoke("upload", this.id, {
+      target: target,
+      paths: Object.prototype.toString.call(paths) === "[object Array]" ? paths : [paths]
+    });
+  };
+  Tab.prototype.downloads = function () {
+    return invoke("downloads", "", {});
+  };
+  Tab.prototype.waitForDownload = function (name, timeoutMs) {
+    return invoke("waitForDownload", this.id, { name: name || "", timeout_ms: timeoutMs || 60000 });
+  };
+
+  // Network: what the page asked for and got. Reading the JSON a page rendered
+  // from is one call instead of a scraping loop.
+  Tab.prototype.responses = function () {
+    return invoke("responses", this.id, {});
+  };
+  Tab.prototype.waitForResponse = function (url, opts) {
+    return invoke("waitForResponse", this.id, merge({ url: url || "", timeout_ms: 30000 }, opts || {}));
+  };
+  Tab.prototype.responseBody = function (idOrResponse) {
+    var id = typeof idOrResponse === "string" ? idOrResponse : idOrResponse.request_id;
+    return invoke("responseBody", this.id, { id: id });
+  };
+
+  // Assertions for e2e scripts: a failure says what it expected and what it saw.
+  Tab.prototype.assertVisible = function (target) {
+    if (!this.visible(target)) {
+      throw new Error("assertVisible: " + JSON.stringify(target) + " is not visible");
+    }
+    return true;
+  };
+  Tab.prototype.assertText = function (target, want, opts) {
+    var got = this.text(target);
+    var exact = opts && opts.exact;
+    var ok = exact ? got === want : String(got).indexOf(want) >= 0;
+    if (!ok) {
+      throw new Error("assertText: " + JSON.stringify(target) + " contains " +
+        JSON.stringify(String(got).slice(0, 200)) + ", want " + (exact ? "exactly " : "") + JSON.stringify(want));
+    }
+    return true;
+  };
+  Tab.prototype.assertCount = function (target, want) {
+    var got = this.count(target);
+    if (got !== want) {
+      throw new Error("assertCount: " + JSON.stringify(target) + " has " + got + ", want " + want);
+    }
+    return true;
+  };
+
   Tab.prototype.clearStorage = function () {
     return invoke("clearStorage", this.id, {});
   };

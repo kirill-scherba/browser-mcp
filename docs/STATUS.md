@@ -6,6 +6,33 @@
 is a module of the installation: a person logs in on a phone and hands the tab
 back.
 
+## 0.4.0 — M2: the rest of the browser
+
+- [x] **Frames**: `frames()`, `frame({url|name|index})`, `mainFrame()`. Element
+      search, `eval`, `text`, clicks and `snapshot()` work inside the frame; the
+      box model already carries page coordinates, so no offset is added (the first
+      guess was the opposite and a test settled it)
+- [x] **Dialogs**: a page that opens `alert`/`confirm`/`prompt` used to block the
+      tab until the operation timeout. Dialogs are answered at once and recorded
+      (`dialogs()`, `dialogPolicy()`); the default accepts alerts and dismisses
+      confirm/prompt
+- [x] **Files**: `upload(target, paths)` through `DOM.setFileInputFiles`,
+      `waitForDownload(name)`, `downloads()`
+- [x] **Network**: `waitForResponse(url, {status})`, `responseBody()`,
+      `responses()` — a page that renders from JSON is read from the answer
+- [x] **Assertions**: `assertVisible`, `assertText`, `assertCount` with a message
+      that names the selector, what it saw and what it wanted
+- [x] **Snapshot diff**: `snapshot({diff: true})` answers "did the click work"
+      with the lines that changed
+- [x] **A stale handover is released** after `-handover-timeout` (30 min) without
+      a touch on the screen, so a person who walked away cannot keep the agent
+      blind; an active screen is never cut off
+- [x] `tabs.json` keeps titles, so a restored tab shows a name until the page sets
+      its own
+- [x] `scroll({target, dy})` is accepted next to `scroll("e12", 400)`
+- [x] `browser_help` lists the real sections of the cheat sheet instead of a
+      hand-written list
+
 ## 0.3.5 — the browser remembers, and sleeps
 
 - [x] Open pages are remembered: `tabs.json` next to the profile keeps up to eight

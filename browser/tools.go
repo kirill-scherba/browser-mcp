@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the server version, replaced at build time if needed.
-var Version = "0.3.6"
+var Version = "0.4.0"
 
 // ExecArgs are the arguments of browser_exec.
 type ExecArgs struct {
@@ -59,20 +59,22 @@ type HandoverArgs struct {
 
 // Status is what browser_status answers.
 type Status struct {
-	Running        bool      `json:"running"`
-	Version        string    `json:"version"`
-	Chrome         string    `json:"chrome"`
-	Headless       bool      `json:"headless"`
-	Profile        string    `json:"profile"`
-	Downloads      string    `json:"downloads"`
-	UptimeSec      int64     `json:"uptime_sec,omitempty"`
-	IdleSec        int64     `json:"idle_sec,omitempty"`
-	IdleTimeout    string    `json:"idle_timeout,omitempty"`
-	RestoredTabs   int       `json:"restored_tabs,omitempty"`
-	DefaultTimeout string    `json:"default_timeout"`
-	Handover       *Handover `json:"handover,omitempty"`
-	Tabs           []TabInfo `json:"tabs"`
-	LastError      string    `json:"last_error,omitempty"`
+	Running         bool      `json:"running"`
+	Version         string    `json:"version"`
+	Chrome          string    `json:"chrome"`
+	Headless        bool      `json:"headless"`
+	Profile         string    `json:"profile"`
+	Downloads       string    `json:"downloads"`
+	UptimeSec       int64     `json:"uptime_sec,omitempty"`
+	IdleSec         int64     `json:"idle_sec,omitempty"`
+	IdleTimeout     string    `json:"idle_timeout,omitempty"`
+	RestoredTabs    int       `json:"restored_tabs,omitempty"`
+	DefaultTimeout  string    `json:"default_timeout"`
+	Handover        *Handover `json:"handover,omitempty"`
+	HandoverIdleSec int64     `json:"handover_idle_sec,omitempty"`
+	HandoverTimeout string    `json:"handover_timeout,omitempty"`
+	Tabs            []TabInfo `json:"tabs"`
+	LastError       string    `json:"last_error,omitempty"`
 }
 
 // Tools returns the tool set of the server.
@@ -221,7 +223,8 @@ func helpTool() server.ServerTool {
 	tool := mcp.NewTool("browser_help",
 		mcp.WithDescription("Print the scripting API of browser_exec: tabs, navigation, snapshots, selectors, "+
 			"actions, waiting, and the shape of the result. Read it once per session."),
-		mcp.WithString("topic", mcp.Description("Section: tabs, navigation, looking, acting, waiting, result")),
+		mcp.WithString("topic", mcp.Description("Section: tabs, navigation, looking, acting, waiting, "+
+			"frames, files, dialogs, network, assertions, result")),
 	)
 	return toolmcp.Tool(tool, func(ctx context.Context, in HelpArgs) (string, error) {
 		if strings.TrimSpace(in.Topic) == "" {
@@ -229,10 +232,22 @@ func helpTool() server.ServerTool {
 		}
 		section, ok := helpSection(in.Topic)
 		if !ok {
-			return "", fmt.Errorf("no such section %q: tabs, navigation, looking, acting, waiting, result", in.Topic)
+			return "", fmt.Errorf("no such section %q: %s", in.Topic, strings.Join(helpTopics(), ", "))
 		}
 		return section, nil
 	})
+}
+
+// helpTopics lists the sections of the cheat sheet, so a wrong topic reports the
+// real ones instead of a list somebody forgot to update.
+func helpTopics() []string {
+	var out []string
+	for _, line := range strings.Split(helpDoc, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			out = append(out, strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "## "))))
+		}
+	}
+	return out
 }
 
 // helpSection cuts one "## name" block out of the cheat sheet.
@@ -286,6 +301,10 @@ func statusTool(b *Browser, s *Session) server.ServerTool {
 			st.Chrome = fmt.Sprintf("%s (%s)", st.Chrome, product)
 		}
 		st.Handover = b.HandoverInfo()
+		if st.Handover != nil {
+			st.HandoverIdleSec = int64(b.ScreenIdle(st.Handover).Seconds())
+			st.HandoverTimeout = b.HandoverTimeout().String()
+		}
 		return st, nil
 	})
 }

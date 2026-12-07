@@ -22,6 +22,9 @@ type SnapshotOptions struct {
 	MaxLines int `json:"max_lines,omitempty"`
 	// Interactive keeps only nodes that can be acted on.
 	Interactive bool `json:"interactive,omitempty"`
+	// Diff answers with what changed since the previous snapshot of this tab,
+	// which is what "did my click work" really asks.
+	Diff bool `json:"diff,omitempty"`
 }
 
 // interestingRoles are the roles worth a line even when they hold no ref: they
@@ -66,8 +69,12 @@ func (t *Tab) Snapshot(opts SnapshotOptions) (string, error) {
 		if err := accessibility.Enable().Do(ctx); err != nil {
 			return err
 		}
+		req := accessibility.GetFullAXTree()
+		if frame := t.ActiveFrame(); frame != "" {
+			req = req.WithFrameID(cdp.FrameID(frame))
+		}
 		var err error
-		nodes, err = accessibility.GetFullAXTree().Do(ctx)
+		nodes, err = req.Do(ctx)
 		return err
 	}, t.b.opts.DefaultTimeout)
 	if err != nil {
@@ -114,13 +121,20 @@ func (t *Tab) Snapshot(opts SnapshotOptions) (string, error) {
 	if state.truncated {
 		fmt.Fprintf(&sb, "… truncated at %d lines: narrow it with snapshot({within:\"e12\"}) or max_lines\n", opts.MaxLines)
 	}
+
+	full := sb.String()
+	text := full
+	if opts.Diff {
+		text = t.diffSnapshot(full)
+	}
 	t.mu.Lock()
+	t.lastSnap = full
 	if len(t.refs) == 0 && opts.Within == "" {
 		// nothing actionable was found; leave refs empty rather than stale
 		t.refs = map[string]cdp.BackendNodeID{}
 	}
 	t.mu.Unlock()
-	return sb.String(), nil
+	return text, nil
 }
 
 type snapState struct {

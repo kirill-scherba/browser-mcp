@@ -53,6 +53,7 @@ t.snapshot()                            // accessibility tree with refs
 t.snapshot({max_lines: 150})            // shorter
 t.snapshot({within: "e5"})              // one subtree
 t.snapshot({interactive: true})         // only things to act on
+t.snapshot({diff: true})                // what changed since the last snapshot
 t.text()                                // visible text of the page
 t.text("css=table")                     // of one element
 t.html("e3"); t.attr("e3", "href"); t.value("e7")
@@ -96,6 +97,66 @@ ignore `element.click()` — and sites that look for trusted events — behave a
 they do for a person. When a click is intercepted by an overlay, the error says
 so; then aim with `clickAt`.
 
+## Frames
+
+```js
+t.frames()                       // [{id, url, name, depth}], the page first
+t.frame({url: "/pay"})           // by url substring
+t.frame({name: "checkout"}); t.frame(1)   // by name attribute, by position
+t.mainFrame()                    // back to the page itself
+```
+
+While a frame is active, element search, `eval`, `text` and clicks work inside
+it; refs and coordinates follow the frame. `snapshot()` shows the frame's tree.
+
+## Files
+
+```js
+t.upload("css=input[type=file]", ["/tmp/report.pdf"])    // -> {files: 1}
+t.waitForDownload("report", 30000)                       // -> {name, path, bytes}
+t.downloads()                                            // what is already there
+```
+
+The paths are on the machine the browser runs on — the same machine the agent
+works on.
+
+## Dialogs
+
+A page that opens `alert`, `confirm` or `prompt` blocks every call on the tab
+until it is answered, so the screen answers at once and records what happened:
+
+```js
+t.dialogs()                      // [{type, message, action, answer}]
+t.dialogPolicy("accept", "Baron") // answer everything, prompt() gets "Baron"
+t.dialogPolicy("dismiss")
+t.dialogs({clear: true})
+```
+
+The default accepts an `alert` (it only informs) and dismisses `confirm` and
+`prompt`: consent is not given on someone's behalf.
+
+## Network
+
+For a page that renders from JSON, read the answer instead of the DOM:
+
+```js
+t.click("css=#load");
+const r = t.waitForResponse("/api/items", {status: 200, timeout_ms: 10000});
+const data = JSON.parse(t.responseBody(r));
+t.responses()                    // what the page received recently
+```
+
+## Assertions
+
+```js
+t.assertVisible({role: "button", name: "Save"});
+t.assertText("css=h1", "Заказ оформлен");
+t.assertCount("css=tr", 10);
+```
+
+A failure names the selector, what it saw and what it wanted — the value of an
+e2e script is in the message it leaves behind.
+
 ## Waiting
 
 ```js
@@ -104,6 +165,7 @@ t.waitFor({role: "button", name: "Готово"}, 30000)
 t.waitFor({text: "Отклик отправлен"})
 t.waitFor({url: "/vacancy/"})               // url contains
 t.waitFor({css: ".spinner", gone: true})    // disappeared
+t.waitForResponse("/api/items")             // a network answer arrived
 t.waitFor("css=#done")                      // string shorthand
 t.sleep(500)                                // only when nothing else fits
 ```

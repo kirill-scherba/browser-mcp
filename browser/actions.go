@@ -163,6 +163,9 @@ func (t *Tab) centerOf(backend cdp.BackendNodeID, scroll bool) (float64, float64
 			return fmt.Errorf("element has no box (hidden or detached): %w", err)
 		}
 		q := box.Content
+		// The box model is already in the coordinates of the page that receives
+		// the click, frames included: no offset has to be added, and adding one
+		// was the first guess and a wrong one (07.12.2026).
 		x = (q[0] + q[2] + q[4] + q[6]) / 4
 		y = (q[1] + q[3] + q[5] + q[7]) / 4
 		return nil

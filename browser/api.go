@@ -92,7 +92,7 @@ func (s *Session) call(op, tabID string, raw json.RawMessage) (any, error) {
 		return map[string]any{"ok": true}, nil
 
 	case "downloads":
-		return s.b.downloads()
+		return s.b.Downloads()
 	}
 	return nil, fmt.Errorf("unknown operation %q", op)
 }
@@ -514,6 +514,102 @@ func (s *Session) tabCall(t *Tab, op string, raw json.RawMessage) (any, error) {
 			return map[string]any{"ok": true}, nil
 		}
 		return t.ReadClipboard()
+
+	case "dialogs":
+		var a struct {
+			Policy string  `json:"policy"`
+			Text   *string `json:"text"`
+			Clear  bool    `json:"clear"`
+		}
+		_ = decode(raw, &a)
+		if a.Policy != "" {
+			t.SetDialogPolicy(a.Policy)
+		}
+		if a.Text != nil {
+			t.SetDialogText(*a.Text)
+		}
+		if a.Clear {
+			t.ClearDialogs()
+		}
+		return map[string]any{"ok": true, "dialogs": t.Dialogs()}, nil
+
+	case "frames":
+		return t.Frames()
+
+	case "frame":
+		var a struct {
+			Index int    `json:"index"`
+			URL   string `json:"url"`
+			Name  string `json:"name"`
+			Main  bool   `json:"main"`
+		}
+		if err := decode(raw, &a); err != nil {
+			return nil, err
+		}
+		if a.Main {
+			t.UseMainFrame()
+			return map[string]any{"ok": true, "frame": ""}, nil
+		}
+		info, err := t.UseFrame(FrameSelector{Index: a.Index, URL: a.URL, Name: a.Name})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "frame": info}, nil
+
+	case "upload":
+		var a struct {
+			Target json.RawMessage `json:"target"`
+			Paths  []string        `json:"paths"`
+		}
+		if err := decode(raw, &a); err != nil {
+			return nil, err
+		}
+		sel, err := ParseSelector(a.Target)
+		if err != nil {
+			return nil, err
+		}
+		n, err := t.Upload(sel, a.Paths)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "files": n}, nil
+
+	case "waitForDownload":
+		var a struct {
+			Name      string `json:"name"`
+			TimeoutMs int    `json:"timeout_ms"`
+		}
+		if err := decode(raw, &a); err != nil {
+			return nil, err
+		}
+		d, err := t.WaitForDownload(a.Name, time.Duration(a.TimeoutMs)*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		return d, nil
+
+	case "responses":
+		return t.Responses(), nil
+
+	case "waitForResponse":
+		var a struct {
+			URL       string `json:"url"`
+			Status    int64  `json:"status"`
+			TimeoutMs int    `json:"timeout_ms"`
+		}
+		if err := decode(raw, &a); err != nil {
+			return nil, err
+		}
+		return t.WaitForResponse(a.URL, a.Status, time.Duration(a.TimeoutMs)*time.Millisecond)
+
+	case "responseBody":
+		var a struct {
+			ID string `json:"id"`
+		}
+		if err := decode(raw, &a); err != nil {
+			return nil, err
+		}
+		return t.ResponseBody(a.ID)
 
 	case "clearStorage":
 		if err := t.ClearStorage(); err != nil {

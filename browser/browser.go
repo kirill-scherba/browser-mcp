@@ -50,6 +50,10 @@ type Options struct {
 	// profile and the tabs stay on disk, so the next call wakes the same browser.
 	// Zero keeps it running.
 	IdleTimeout time.Duration
+	// HandoverTimeout releases a handover nobody touched for this long: a person
+	// who walked away must not keep the agent blind until somebody remembers.
+	// Zero keeps the handover forever.
+	HandoverTimeout time.Duration
 	// ReadyTimeout bounds the wait for a navigation to reach a usable
 	// document. Exceeding it is a note, not a failure: a page that streams or
 	// long-polls never finishes loading, and the script knows better what it
@@ -73,14 +77,15 @@ func DefaultOptions() Options {
 	}
 
 	return Options{
-		Headless:       true,
-		ProfileDir:     filepath.Join(base, "profile"),
-		DownloadDir:    dl,
-		WindowSize:     "1440,900",
-		DefaultTimeout: 60 * time.Second,
-		ReadyTimeout:   15 * time.Second,
-		IdleTimeout:    10 * time.Minute,
-		LiveAddr:       "127.0.0.1:0",
+		Headless:        true,
+		ProfileDir:      filepath.Join(base, "profile"),
+		DownloadDir:     dl,
+		WindowSize:      "1440,900",
+		DefaultTimeout:  60 * time.Second,
+		ReadyTimeout:    15 * time.Second,
+		IdleTimeout:     10 * time.Minute,
+		HandoverTimeout: 30 * time.Minute,
+		LiveAddr:        "127.0.0.1:0",
 	}
 }
 
@@ -128,6 +133,9 @@ func New(opts Options) *Browser {
 	}
 	if opts.IdleTimeout == 0 {
 		opts.IdleTimeout = 10 * time.Minute
+	}
+	if opts.HandoverTimeout == 0 {
+		opts.HandoverTimeout = 30 * time.Minute
 	}
 	if opts.WindowSize == "" {
 		opts.WindowSize = "1440,900"
@@ -212,14 +220,14 @@ func (b *Browser) startLocked() error {
 
 	// Put back the pages of the previous run. The profile already carries the
 	// logins; this is only "where was I".
-	urls, current := b.loadTabs()
+	entries, current := b.loadTabs()
 	b.restored = 0
-	for i, url := range urls {
+	for i, entry := range entries {
 		var tab *Tab
 		if i == 0 {
 			tab = t
 		} else {
-			tab = b.newTabLocked(url)
+			tab = b.newTabLocked(entry.URL)
 			if tab == nil {
 				continue
 			}
@@ -227,9 +235,18 @@ func (b *Browser) startLocked() error {
 			b.order = append(b.order, tab.id)
 		}
 		if i == 0 {
-			if _, err := tab.Navigate(url); err != nil && b.lastErr == nil {
+			if _, err := tab.Navigate(entry.URL); err != nil && b.lastErr == nil {
 				b.lastErr = err
 			}
+		}
+		// The remembered title is shown until the page sets its own: a restored
+		// tab that first says "" and then "Home" looks like a bug.
+		if entry.Title != "" {
+			tab.mu.Lock()
+			if tab.title == "" {
+				tab.title = entry.Title
+			}
+			tab.mu.Unlock()
 		}
 		b.restored++
 	}
@@ -243,6 +260,20 @@ func (b *Browser) startLocked() error {
 // Touch marks the browser as used: it is what keeps the idle monitor from
 // putting a working browser to sleep.
 func (b *Browser) Touch() { b.idleAt.Store(time.Now().UnixNano()) }
+
+// HandoverTimeout is the configured limit of an untouched handover.
+func (b *Browser) HandoverTimeout() time.Duration { return b.opts.HandoverTimeout }
+
+// ScreenIdle is how long a person has been away from a handover.
+func (b *Browser) ScreenIdle(h *Handover) time.Duration {
+	b.handoverMu.Lock()
+	ms := b.screen
+	b.handoverMu.Unlock()
+	if ms == nil {
+		return time.Since(h.Since)
+	}
+	return ms.Idle(h.Since)
+}
 
 // IdleFor is how long the browser has been unused.
 func (b *Browser) IdleFor() time.Duration {
@@ -261,13 +292,17 @@ func (b *Browser) watchIdle(ctx context.Context) {
 	if timeout <= 0 {
 		return
 	}
-	// Ten checks per idle period, but never more often than twice a minute.
-	tick := timeout / 10
+	// Ten checks per period, for both clocks: an untouched handover has its own
+	// limit, and a monitor that only wakes every thirty seconds would hold a
+	// finished handover for half a minute.
+	tick := 30 * time.Second
+	for _, t := range []time.Duration{timeout, b.opts.HandoverTimeout} {
+		if t > 0 && t/10 < tick {
+			tick = t / 10
+		}
+	}
 	if tick < 20*time.Millisecond {
 		tick = 20 * time.Millisecond
-	}
-	if tick > 30*time.Second {
-		tick = 30 * time.Second
 	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -277,7 +312,13 @@ func (b *Browser) watchIdle(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if !b.Running() || b.HandoverInfo() != nil {
+		if h := b.HandoverInfo(); h != nil {
+			if b.HandoverTimeout() > 0 && b.ScreenIdle(h) >= b.HandoverTimeout() {
+				_, _ = b.HandoverRelease()
+			}
+			continue
+		}
+		if !b.Running() {
 			continue
 		}
 		if b.IdleFor() >= timeout {

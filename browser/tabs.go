@@ -6,6 +6,7 @@ package browser
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,13 +17,22 @@ import (
 // is a browser left running for a week, not a working set.
 const maxRestoredTabs = 8
 
+// tabEntry is one remembered page. The title is kept as well as the address: a
+// tab strip that shows URLs until every page loads looks broken.
+type tabEntry struct {
+	URL   string `json:"url"`
+	Title string `json:"title,omitempty"`
+}
+
 // tabsState is what the browser remembers between runs: which pages were open
 // and which one was current. Cookies and logins live in the profile; this file
 // only answers "where was I".
 type tabsState struct {
-	URLs    []string  `json:"urls"`
-	Current int       `json:"current"`
-	SavedAt time.Time `json:"saved_at"`
+	Tabs    []tabEntry `json:"tabs"`
+	Current int        `json:"current"`
+	SavedAt time.Time  `json:"saved_at"`
+	// URLs is the format of 0.3.5 and earlier; read, never written.
+	URLs []string `json:"urls,omitempty"`
 }
 
 func (b *Browser) tabsPath() string {
@@ -63,15 +73,15 @@ func (b *Browser) saveTabsLocked() {
 			continue
 		}
 		if id == current {
-			state.Current = len(state.URLs)
+			state.Current = len(state.Tabs)
 		}
-		state.URLs = append(state.URLs, url)
-		if len(state.URLs) >= maxRestoredTabs {
+		state.Tabs = append(state.Tabs, tabEntry{URL: url, Title: t.CachedTitle()})
+		if len(state.Tabs) >= maxRestoredTabs {
 			break
 		}
 	}
 
-	if len(state.URLs) == 0 {
+	if len(state.Tabs) == 0 {
 		return
 	}
 	raw, err := json.MarshalIndent(state, "", "  ")
@@ -86,7 +96,7 @@ func (b *Browser) saveTabsLocked() {
 
 // loadTabs reads the pages of the previous run. An old file is ignored: a list
 // from a month ago is not a session, it is a memory.
-func (b *Browser) loadTabs() ([]string, int) {
+func (b *Browser) loadTabs() ([]tabEntry, int) {
 	raw, err := os.ReadFile(b.tabsPath())
 	if err != nil {
 		return nil, 0
@@ -98,13 +108,17 @@ func (b *Browser) loadTabs() ([]string, int) {
 	if time.Since(state.SavedAt) > 30*24*time.Hour {
 		return nil, 0
 	}
-	var urls []string
-	for _, u := range state.URLs {
-		if isWebURL(u) && len(urls) < maxRestoredTabs {
-			urls = append(urls, u)
+	tabs := state.Tabs
+	for _, u := range state.URLs { // 0.3.5 and earlier
+		tabs = append(tabs, tabEntry{URL: u})
+	}
+	var out []tabEntry
+	for _, t := range tabs {
+		if isWebURL(t.URL) && len(out) < maxRestoredTabs {
+			out = append(out, t)
 		}
 	}
-	return urls, state.Current
+	return out, state.Current
 }
 
 // isWebURL keeps the restore to pages. A file:// or devtools:// address from a
@@ -118,4 +132,59 @@ func (b *Browser) RestoredTabs() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.restored
+}
+
+// diffSnapshot answers with the lines that disappeared and the lines that
+// appeared since the previous snapshot. It is a set difference, not a minimal
+// edit script: for "what changed on this page" that is enough and it never lies
+// about a line being new when it is not.
+func (t *Tab) diffSnapshot(now string) string {
+	t.mu.Lock()
+	before := t.lastSnap
+	t.mu.Unlock()
+	if before == "" {
+		return "no previous snapshot to compare with; this is the first one:\n" + now
+	}
+	oldLines := strings.Split(before, "\n")
+	newLines := strings.Split(now, "\n")
+	oldSet := map[string]int{}
+	for _, l := range oldLines {
+		oldSet[l]++
+	}
+	newSet := map[string]int{}
+	for _, l := range newLines {
+		newSet[l]++
+	}
+
+	var gone, came []string
+	for _, l := range oldLines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if oldSet[l] > 0 && newSet[l] == 0 {
+			gone = append(gone, l)
+			oldSet[l] = 0
+		}
+	}
+	for _, l := range newLines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if newSet[l] > 0 && oldSet[l] == 0 {
+			came = append(came, l)
+			newSet[l] = 0
+		}
+	}
+	if len(gone) == 0 && len(came) == 0 {
+		return "no change since the previous snapshot"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "changed since the previous snapshot: %d removed, %d added\n", len(gone), len(came))
+	for _, l := range gone {
+		fmt.Fprintf(&sb, "- %s\n", strings.TrimSpace(l))
+	}
+	for _, l := range came {
+		fmt.Fprintf(&sb, "+ %s\n", strings.TrimSpace(l))
+	}
+	return sb.String()
 }

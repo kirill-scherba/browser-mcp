@@ -173,8 +173,12 @@ func (t *Tab) findByRole(sel Selector) (cdp.BackendNodeID, error) {
 		if err := accessibility.Enable().Do(ctx); err != nil {
 			return err
 		}
+		req := accessibility.GetFullAXTree()
+		if frame := t.ActiveFrame(); frame != "" {
+			req = req.WithFrameID(cdp.FrameID(frame))
+		}
 		var err error
-		nodes, err = accessibility.GetFullAXTree().Do(ctx)
+		nodes, err = req.Do(ctx)
 		return err
 	}, t.b.opts.DefaultTimeout)
 	if err != nil {
@@ -216,7 +220,14 @@ func (t *Tab) findObject(sel Selector) (*runtime.RemoteObject, error) {
 	expr := selectorExpr(sel)
 	var obj *runtime.RemoteObject
 	err := t.run(func(ctx context.Context) error {
-		res, exc, err := runtime.Evaluate(expr).WithAwaitPromise(true).Do(ctx)
+		t.mu.Lock()
+		ctxID := t.frameCtxID
+		t.mu.Unlock()
+		eval := runtime.Evaluate(expr).WithAwaitPromise(true)
+		if ctxID != 0 {
+			eval = eval.WithContextID(ctxID)
+		}
+		res, exc, err := eval.Do(ctx)
 		if err != nil {
 			return err
 		}

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chromedp/cdproto/emulation"
@@ -234,6 +235,11 @@ type ModuleServer struct {
 	// an input event, so a click is answered at once even if the page is idle.
 	pushedHash uint32
 	forcePush  bool
+
+	// screenAt is the last moment a person did anything on the screen. A
+	// handover nobody touches is released by the idle monitor: leaving the agent
+	// blind for hours because a person walked away is worse than asking again.
+	screenAt atomic.Int64
 }
 
 // NewModuleServer builds the screen server without starting it.
@@ -325,6 +331,19 @@ func (ms *ModuleServer) routes() {
 	})
 }
 
+// markScreen records that a person is present.
+func (ms *ModuleServer) markScreen() { ms.screenAt.Store(time.Now().UnixNano()) }
+
+// Idle returns how long the screen has been untouched by a person. Before the
+// first request it counts from the moment the handover started.
+func (ms *ModuleServer) Idle(since time.Time) time.Duration {
+	last := ms.screenAt.Load()
+	if last == 0 {
+		return time.Since(since)
+	}
+	return time.Since(time.Unix(0, last))
+}
+
 func (ms *ModuleServer) setTab(t *Tab) {
 	ms.mu.Lock()
 	token, err := randomToken()
@@ -368,6 +387,7 @@ func (ms *ModuleServer) authorized(r *http.Request) bool {
 // installation; every relative address resolves against it.
 func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	prefix := strings.TrimRight(r.Header.Get("X-AnyText-Prefix"), "/")
 	if prefix == "" {
 		// Opened directly, not through the installation: resolve relative
@@ -398,6 +418,7 @@ func (ms *ModuleServer) page(w http.ResponseWriter, r *http.Request) {
 
 func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	h := ms.b.HandoverInfo()
@@ -422,6 +443,7 @@ func (ms *ModuleServer) state(w http.ResponseWriter, r *http.Request) {
 
 func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -458,6 +480,7 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 
 func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -484,6 +507,7 @@ func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 
 func (ms *ModuleServer) handleRelease(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -519,6 +543,7 @@ func (ms *ModuleServer) viewport(t *Tab) (int, int) {
 // screen updates seven times a second no matter how fast the server is.
 func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -601,6 +626,7 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 // handleViewport remembers the size the screen was measured at.
 func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -662,6 +688,7 @@ func (ms *ModuleServer) tabList() []map[string]any {
 // handleTabs opens, selects and closes tabs from the screen.
 func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return
@@ -710,6 +737,7 @@ func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 // handleNavigate goes to an address typed in the screen's address bar.
 func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
 	ms.b.Touch()
+	ms.markScreen()
 	if !ms.authorized(r) {
 		http.Error(w, "no handover", http.StatusConflict)
 		return

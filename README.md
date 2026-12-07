@@ -138,6 +138,12 @@ t.select("e4", "value"); t.check("e5", true)
 t.text(); t.text("css=table"); t.attr("e3", "href"); t.value("e7"); t.html()
 t.count("css=tr"); t.exists("e9"); t.visible("e9"); t.eval("document.title")
 t.waitFor({text: "Saved"}, 10000); t.waitFor({url: "/done/"}); t.waitFor({css: ".spinner", gone: true})
+t.frames(); t.frame({url: "/pay"}); t.mainFrame()          // work inside an iframe
+t.upload("css=input[type=file]", ["/tmp/a.pdf"]); t.waitForDownload("a.pdf")
+t.dialogs(); t.dialogPolicy("accept", "Baron")             // alert/confirm/prompt
+t.waitForResponse("/api/items"); t.responseBody(r)         // read the JSON, not the DOM
+t.assertVisible("e5"); t.assertText("css=h1", "Готово"); t.assertCount("css=tr", 10)
+t.snapshot({diff: true})                                   // what changed
 t.shot(); t.shot({full: true}); t.shot({target: "e3"})
 tabs(); tab("https://x.y"); tab("t2"); t.close(); t.console(); t.clipboard("text")
 ```

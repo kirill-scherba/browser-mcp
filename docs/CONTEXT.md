@@ -98,7 +98,17 @@ a language with state.
     month); cookies live in the profile. Chromium stops after `-idle-timeout` of
     silence, because an idle browser is ~300 MB plus a renderer per tab, and a
     start costs about 300 ms.
-17. **Big values spill to a file.** A value over 20 000 characters is written to
+17. **Frames are a context, not a coordinate system.** Switching a frame creates
+    an isolated world for its JavaScript; `DOM.getBoxModel` already answers in page
+    coordinates, so clicks need no offset. A test with a frame at 120×180 settled
+    it after a wrong first guess.
+18. **Dialogs are answered immediately.** A dialog blocks the renderer, so an
+    unanswered one turns every call on the tab into a timeout. The policy is
+    explicit: accept an alert, dismiss a confirm or a prompt unless told otherwise.
+19. **An untouched handover expires.** Thirty minutes without a touch on the
+    screen releases it; otherwise a person who walked away keeps the agent blind
+    and the browser awake for hours, which happened on 07.12.2026.
+20. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 

@@ -33,6 +33,8 @@ func main() {
 		"how long a navigation waits for the page to become readable")
 	idleTimeout := flag.Duration("idle-timeout", def.IdleTimeout,
 		"stop Chromium after this much silence (0 keeps it running)")
+	handoverTimeout := flag.Duration("handover-timeout", def.HandoverTimeout,
+		"release a handover nobody touched for this long (0 keeps it)")
 	liveAddr := flag.String("live-addr", def.LiveAddr,
 		"where the live view listens while a person drives a tab (empty disables it)")
 	httpAddr := flag.String("http", "", "serve Streamable HTTP on this address instead of stdio, e.g. 127.0.0.1:7790")
@@ -59,16 +61,17 @@ func main() {
 	}
 
 	opts := browser.Options{
-		ChromePath:     *chromePath,
-		Headless:       *headless,
-		ProfileDir:     *profile,
-		DownloadDir:    *downloads,
-		WindowSize:     *windowSize,
-		UserAgent:      *userAgent,
-		DefaultTimeout: *timeout,
-		ReadyTimeout:   *readyTimeout,
-		IdleTimeout:    *idleTimeout,
-		LiveAddr:       *liveAddr,
+		ChromePath:      *chromePath,
+		Headless:        *headless,
+		ProfileDir:      *profile,
+		DownloadDir:     *downloads,
+		WindowSize:      *windowSize,
+		UserAgent:       *userAgent,
+		DefaultTimeout:  *timeout,
+		ReadyTimeout:    *readyTimeout,
+		IdleTimeout:     *idleTimeout,
+		HandoverTimeout: *handoverTimeout,
+		LiveAddr:        *liveAddr,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
