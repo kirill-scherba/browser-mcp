@@ -190,6 +190,7 @@
     }
     stream.onmessage = function (e) {
       streamWorks = true;
+      window.__mode = "stream";
       try { handleFrame(JSON.parse(e.data)); } catch (err) { /* keepalive */ }
     };
     // If the proxy held the response back, nothing arrived: fall back once.
@@ -219,6 +220,7 @@
   function startPolling() {
     if (polling) return;
     polling = true;
+    if (!window.__mode) window.__mode = "poll";
     sendFrame();
     sendFrame();
   }

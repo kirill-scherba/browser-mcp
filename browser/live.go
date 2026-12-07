@@ -568,11 +568,18 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ms.applyViewport(tab)
 	lastWrite := time.Now()
+	// The pace follows the page: a page that changes is captured often, a quiet
+	// one rarely. A stream that captures forty times a second at a still picture
+	// burns a core for nothing, and one that captures slowly feels stuck while a
+	// person scrolls.
+	const active, idle = 40 * time.Millisecond, 300 * time.Millisecond
+	interval := active
+	quiet := 0
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(60 * time.Millisecond):
+		case <-time.After(interval):
 		}
 		if t, _, ok := ms.current(); !ok || t == nil {
 			return
@@ -596,7 +603,14 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		vw, vh := ms.vw, ms.vh
 		ms.vpMu.Unlock()
 
-		if !changed {
+		if changed {
+			quiet = 0
+			interval = active
+		} else {
+			quiet++
+			if quiet > 5 {
+				interval = idle
+			}
 			if time.Since(lastWrite) > 3*time.Second {
 				if _, err := w.Write([]byte(": alive\n\n")); err != nil {
 					return
