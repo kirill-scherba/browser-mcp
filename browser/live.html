@@ -161,33 +161,83 @@
     img.src = "data:image/jpeg;base64," + jpeg;
   }
 
-  function tick() {
-    if (!live || busy) return;
-    busy = true;
-    api("api/frame").then(function (r) {
+  function handleFrame(f) {
+    if (!f) return;
+    if (f.vw) vw = f.vw;
+    if (f.vh) vh = f.vh;
+    if (f.url && document.activeElement !== urlField) urlField.value = f.url;
+    if (!f.jpeg) return;
+    draw(f.jpeg);
+    window.__frames = (window.__frames || 0) + 1;
+    frames++;
+    var now = Date.now();
+    if (now - fpsAt >= 1000) {
+      fpsLabel.textContent = Math.round(frames * 1000 / (now - fpsAt)) + " fps";
+      frames = 0; fpsAt = now;
+    }
+  }
+
+  // The stream is one long response the server pushes frames into: no round trip
+  // per frame. A proxy that buffers it gives nothing, so polling is the fallback.
+  var stream = null, streamWorks = false, polling = false;
+  function startStream() {
+    if (!live || stream) return;
+    try {
+      stream = new EventSource("api/stream?t=" + encodeURIComponent(TOKEN));
+    } catch (e) {
+      startPolling();
+      return;
+    }
+    stream.onmessage = function (e) {
+      streamWorks = true;
+      try { handleFrame(JSON.parse(e.data)); } catch (err) { /* keepalive */ }
+    };
+    // If the proxy held the response back, nothing arrived: fall back once.
+    setTimeout(function () {
+      if (!streamWorks && live) {
+        if (stream) { stream.close(); stream = null; }
+        startPolling();
+      }
+    }, 1200);
+    stream.onerror = function () {
+      if (!streamWorks && live) {
+        if (stream) { stream.close(); stream = null; }
+        startPolling();
+      }
+    };
+  }
+
+  // Two frame requests are kept in flight. On a phone link the round trip is
+  // about ten times the capture itself, so waiting for an answer before asking
+  // for the next one is what made the screen slow: with two in flight one frame
+  // is always on its way while the other is drawn.
+  var inFlight = 0, MAX_IN_FLIGHT = 2;
+  (function () {
+    var p = new URLSearchParams(location.search).get("parallel");
+    if (p) MAX_IN_FLIGHT = Math.max(1, Math.min(4, parseInt(p, 10) || 2));
+  })();
+  function startPolling() {
+    if (polling) return;
+    polling = true;
+    sendFrame();
+    sendFrame();
+  }
+
+  function sendFrame() {
+    if (!live) return;
+    if (inFlight >= MAX_IN_FLIGHT) return;
+    inFlight++;
+    api("api/frame?q=45").then(function (r) {
       if (r.status === 409) { setLive(false); return null; }
       if (!r.ok) return null;
       return r.json();
     }).then(function (f) {
-      if (!f) return;
-      if (f.vw) vw = f.vw;
-      if (f.vh) vh = f.vh;
-      if (f.url && document.activeElement !== urlField) urlField.value = f.url;
-      if (f.jpeg) {
-        draw(f.jpeg);
-        frames++;
-        var now = Date.now();
-        if (now - fpsAt >= 1000) {
-          fpsLabel.textContent = Math.round(frames * 1000 / (now - fpsAt)) + " fps";
-          frames = 0; fpsAt = now;
-        }
-      }
-    }).catch(function () {}).then(function () {
-      busy = false;
-      // No fixed gap: the next request goes out as soon as this answer is drawn.
-      // The round trip paces the stream, and 20 ms is the floor that keeps a
-      // local server from being hammered.
-      if (live) setTimeout(tick, 20);
+      handleFrame(f);
+      inFlight--;
+      if (live) setTimeout(sendFrame, 5);
+    }).catch(function () {
+      inFlight--;
+      if (live) setTimeout(sendFrame, 200);
     });
   }
 
@@ -236,7 +286,7 @@
       if (!s.handover) {
         setLive(false);
       } else {
-        if (!live) { setLive(true); measure(); tick(); refreshTabs(); }
+        if (!live) { setLive(true); measure(); startStream(); refreshTabs(); }
         if (s.tabs) renderTabs(s.tabs);
         if (s.url && document.activeElement !== urlField) urlField.value = s.url;
       }
@@ -296,6 +346,12 @@
     var dy = drag.lastY - p.y;
     drag.moved += Math.abs(dy);
     drag.lastY = p.y;
+    // Remember the last movement, so the release can fling the page on.
+    var now = Date.now();
+    if (now - drag.t > 12) {
+      drag.velocity = dy * 1000 / (now - drag.t);
+      drag.t = now;
+    }
     if (drag.moved > 10) {
       // A finger that moves is a scroll, not a click: this is how a phone
       // scrolls a page, and it is what the person expects under the thumb.
@@ -313,7 +369,18 @@
     if (!drag) return;
     var d = drag;
     drag = null;
-    if (d.moved > 10) return;
+    if (d.moved > 10) {
+      // Inertia: a phone page keeps moving after the finger leaves. Without it
+      // scrolling feels like dragging a picture, not like scrolling a page.
+      var v = d.velocity || 0;
+      (function fling(step) {
+        if (Math.abs(v) < 0.05 || step > 12 || !live) return;
+        post({ type: "wheel", x: d.x, y: d.y, dx: 0, dy: v * 16 });
+        v *= 0.82;
+        setTimeout(function () { fling(step + 1); }, 16);
+      })(0);
+      return;
+    }
     // A tap: down and up in the same place, which the page turns into a click.
     post({ type: "mouse", kind: "down", x: d.x, y: d.y, button: "left", click_count: 1, modifiers: 0 });
     setTimeout(function () {
@@ -379,7 +446,7 @@
     if ("{{TAB}}" !== "") current = "{{TAB}}";
     urlField.value = "{{URL}}";
     measure();
-    tick();
+    startStream();
     refreshTabs();
   } else {
     setLive(false, "перехват не включён: вкладкой управляет агент");

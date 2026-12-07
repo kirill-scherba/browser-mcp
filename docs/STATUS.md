@@ -2,9 +2,25 @@
 
 ## Current version
 
-**v0.3.3** — six tools, one JavaScript scope over one Chromium, and a screen that
+**v0.3.4** — six tools, one JavaScript scope over one Chromium, and a screen that
 is a module of the installation: a person logs in on a phone and hands the tab
 back.
+
+## 0.3.4 — two frames in flight, and inertia
+
+- [x] The screen keeps **two frame requests in flight**: on a phone link the round
+      trip is about ten times the capture, so waiting for an answer before asking
+      for the next one was the bottleneck. Measured against a proxy with 100 ms
+      round trip: 5.6 fps with one, **10.4 fps with two**, 10.6 with three (the
+      capture pipeline is then the limit)
+- [x] Polling asks for quality 45: about 20 KB → 12 KB per frame, which matters on
+      a mobile relay more than on loopback
+- [x] Inertia: a finger that lifts keeps the page moving with a decaying fling, so
+      scrolling stops feeling like dragging a picture
+- [x] The screen tries a server-sent event stream first and falls back to polling
+      in 1.2 s. The installation proxy buffers SSE — measured: first bytes after
+      5.1 s instead of 0.1 s — so on a phone the fallback is the path; the stream
+      stays for a direct connection
 
 ## 0.3.3 — the screen does not freeze
 

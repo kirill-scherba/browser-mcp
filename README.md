@@ -68,7 +68,10 @@ forwarding, no second tunnel.
 
 The screen is built for a phone. It measures itself and asks the page to be that
 size (`Emulation.setDeviceMetricsOverride`), so the site reflows as on a phone
-instead of a desktop window shrunk into a thumbnail. A tap is a click, a finger
+instead of a desktop window shrunk into a thumbnail. Frames are JPEG screenshots
+with two requests in flight, because on a phone link the round trip is an order of
+magnitude larger than the capture; a server-sent event stream is tried first and
+polling is the fallback, since the installation proxy buffers streams. A tap is a click, a finger
 drag scrolls the page, the tab strip opens, switches and closes tabs, the address
 bar navigates, and a text box feeds the soft keyboard into the focused field —
 which is how a password gets typed without ever passing the agent.

@@ -11,9 +11,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"html"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -226,6 +228,11 @@ type ModuleServer struct {
 	appliedH int
 	vw, vh   int
 	vpAt     time.Time
+
+	// The stream pushes a frame only when the picture changed, and always after
+	// an input event, so a click is answered at once even if the page is idle.
+	pushedHash uint32
+	forcePush  bool
 }
 
 // NewModuleServer builds the screen server without starting it.
@@ -304,6 +311,7 @@ func (ms *ModuleServer) routes() {
 	ms.mux.HandleFunc("POST /api/tabs", ms.handleTabs)
 	ms.mux.HandleFunc("POST /api/navigate", ms.handleNavigate)
 	ms.mux.HandleFunc("POST /api/viewport", ms.handleViewport)
+	ms.mux.HandleFunc("GET /api/stream", ms.handleStream)
 	ms.mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		ms.mu.Lock()
 		h := ms.mcpSrv
@@ -420,7 +428,13 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ms.applyViewport(tab)
-	shot, err := tab.FrameJPEG(60)
+	quality := int64(55)
+	if q := r.URL.Query().Get("q"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n >= 20 && n <= 90 {
+			quality = int64(n)
+		}
+	}
+	shot, err := tab.FrameJPEG(quality)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -457,6 +471,9 @@ func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	ms.vpMu.Lock()
+	ms.forcePush = true
+	ms.vpMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -489,6 +506,89 @@ func (ms *ModuleServer) viewport(t *Tab) (int, int) {
 		ms.vpAt = time.Now()
 	}
 	return ms.vw, ms.vh
+}
+
+// handleStream pushes frames over one long response. The person's phone may be
+// far away: a request per frame costs a round trip, and at 100 ms per trip the
+// screen updates seven times a second no matter how fast the server is.
+func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
+	if !ms.authorized(r) {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming is not supported behind this proxy", http.StatusInternalServerError)
+		return
+	}
+	tab, _, _ := ms.current()
+	if tab == nil {
+		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("retry: 1500\n\n"))
+	flusher.Flush()
+
+	ms.applyViewport(tab)
+	lastWrite := time.Now()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(60 * time.Millisecond):
+		}
+		if t, _, ok := ms.current(); !ok || t == nil {
+			return
+		} else if t != tab {
+			tab = t
+			ms.applyViewport(tab)
+		}
+
+		shot, err := tab.FrameJPEG(55)
+		if err != nil {
+			continue
+		}
+		sum := crc32.ChecksumIEEE(shot)
+
+		ms.vpMu.Lock()
+		changed := sum != ms.pushedHash || ms.forcePush
+		if changed {
+			ms.pushedHash = sum
+			ms.forcePush = false
+		}
+		vw, vh := ms.vw, ms.vh
+		ms.vpMu.Unlock()
+
+		if !changed {
+			if time.Since(lastWrite) > 3*time.Second {
+				if _, err := w.Write([]byte(": alive\n\n")); err != nil {
+					return
+				}
+				flusher.Flush()
+				lastWrite = time.Now()
+			}
+			continue
+		}
+		payload, err := json.Marshal(map[string]any{
+			"jpeg": base64.StdEncoding.EncodeToString(shot),
+			"vw":   vw,
+			"vh":   vh,
+			"url":  tab.CachedURL(),
+		})
+		if err != nil {
+			continue
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return
+		}
+		flusher.Flush()
+		lastWrite = time.Now()
+	}
 }
 
 // handleViewport remembers the size the screen was measured at.

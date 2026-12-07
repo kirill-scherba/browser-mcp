@@ -85,7 +85,15 @@ a language with state.
     request open never fires the load event; waiting for it turned a 0.7 s page
     (cooksy.teonet.app) into a 60 s timeout. The wait is capped by
     `-ready-timeout`, and hitting the cap is a note, not an error.
-14. **Big values spill to a file.** A value over 20 000 characters is written to
+14. **The screen keeps two frames in flight.** A phone link costs 100–150 ms per
+    round trip and a capture costs 35 ms: one request at a time is dominated by
+    waiting, not by drawing. Two in flight nearly double the frame rate (measured
+    5.6 → 10.4 fps against a 100 ms proxy); three add nothing.
+15. **SSE does not survive the installation proxy**, which buffers it: the first
+    bytes of a stream arrived after 5.1 s instead of 0.1 s. The screen asks for a
+    stream first and falls back to polling, so a direct connection takes the better
+    path and a phone takes the working one.
+16. **Big values spill to a file.** A value over 20 000 characters is written to
     the temp directory and the answer points at it, so one call cannot burn the
     context.
 
