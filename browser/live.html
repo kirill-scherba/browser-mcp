@@ -52,7 +52,8 @@
     pointer-events: none; }
   #thumb { position: absolute; right: 0; width: 6px; border-radius: 3px; background: #55606d;
     opacity: .85; }
-  #empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+  #empty { position: absolute; inset: 0; display: none; flex-direction: column; gap: 12px;
+    align-items: center; justify-content: center; align-items: center; justify-content: center;
     text-align: center; color: var(--dim); padding: 24px; }
 
   #login { flex: none; background: #1a1f26; border-top: 1px solid var(--line); padding: 8px; }
@@ -86,7 +87,8 @@
 <div id="stage">
   <canvas id="c" width="1" height="1"></canvas>
   <div id="sbar"><div id="thumb"></div></div>
-  <div id="empty">перехват не включён: вкладкой управляет агент</div>
+  <div id="empty"><div id="empty-text">перехват не включён: вкладкой управляет агент</div>
+    <button id="take" class="send">Взять управление</button></div>
 </div>
 
 <div id="login" hidden>
@@ -171,11 +173,21 @@
     releaseBtn.disabled = !on;
     empty.style.display = on ? "none" : "flex";
     if (!on) {
-      empty.textContent = why || "перехват не включён: вкладкой управляет агент";
+      document.getElementById("empty-text").textContent = why || "перехват не включён: вкладкой управляет агент";
       canvas.width = 1; canvas.height = 1;
       fpsLabel.textContent = "–";
     }
   }
+
+  // Taking the screen needs nobody's permission but the person at the screen: the window asks the
+  // module for the tab, and the agent is stopped until it is given back (07.12.2026).
+  document.getElementById("take").addEventListener("click", function () {
+    api("api/take", {}).then(function (r) {
+      if (!r.ok) { document.getElementById("empty-text").textContent = "не удалось взять управление: " + r.status; return; }
+      document.getElementById("empty-text").textContent = "забираю…";
+      refreshState();
+    }).catch(function () { document.getElementById("empty-text").textContent = "модуль не отвечает"; });
+  });
 
   // --- the page becomes as big as the window --------------------------------
   function measure() {

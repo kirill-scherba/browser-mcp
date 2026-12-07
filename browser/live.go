@@ -364,6 +364,7 @@ func (ms *ModuleServer) routes() {
 	ms.mux.HandleFunc("POST /api/report", ms.handleReport)
 	ms.mux.HandleFunc("GET /api/login", ms.handleLoginForm)
 	ms.mux.HandleFunc("POST /api/login", ms.handleLoginSubmit)
+	ms.mux.HandleFunc("POST /api/take", ms.handleTake)
 	ms.mux.HandleFunc("POST /api/input", ms.handleInput)
 	ms.mux.HandleFunc("POST /api/release", ms.handleRelease)
 	ms.mux.HandleFunc("GET /api/tabs", ms.handleTabs)
@@ -646,6 +647,24 @@ func (ms *ModuleServer) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tab.applyInput(ev); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleTake gives the screen to the person in the window. It is the same handover the agent takes
+// through MCP, started by a button: asking an agent for permission to look at one's own browser is
+// not a workflow (07.12.2026).
+func (ms *ModuleServer) handleTake(w http.ResponseWriter, r *http.Request) {
+	ms.b.Touch()
+	ms.markScreen()
+	ms.requests.Add(1)
+	if ms.b.HandoverInfo() != nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if _, err := ms.b.HandoverTake("current"); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
