@@ -14,8 +14,9 @@
   body { display: flex; flex-direction: column; height: 100dvh; }
 
   #tabs { display: flex; gap: 4px; align-items: center; padding: 6px 6px 0; overflow-x: auto;
-    background: var(--bar); flex: none; scrollbar-width: none; }
-  #tabs::-webkit-scrollbar { display: none; }
+    background: var(--bar); flex: none; scrollbar-width: thin; }
+  #tabs::-webkit-scrollbar { height: 6px; }
+  #tabs::-webkit-scrollbar-thumb { background: #3a414b; border-radius: 3px; }
   .tab { display: flex; align-items: center; gap: 6px; max-width: 46vw; padding: 6px 8px;
     background: #23272e; border: 1px solid var(--line); border-bottom: none;
     border-radius: 8px 8px 0 0; color: var(--dim); white-space: nowrap; flex: none; }
@@ -49,10 +50,14 @@
     touch-action: none; outline: none; background: #fff; image-rendering: auto; }
   /* The scrollbar of the site, drawn from its own scroll position: the picture is the page, and a
      page without a scrollbar reads as a screenshot (07.12.2026). */
-  #sbar { position: absolute; top: 0; right: 2px; bottom: 0; width: 8px; display: none;
+  #sbar { position: absolute; top: 0; right: 2px; bottom: 10px; width: 8px; display: none;
     pointer-events: none; }
   #thumb { position: absolute; right: 0; width: 6px; border-radius: 3px; background: #55606d;
-    opacity: .85; }
+    opacity: .85; pointer-events: auto; cursor: grab; }
+  #sbarh { position: absolute; left: 0; right: 12px; bottom: 2px; height: 8px; display: none;
+    pointer-events: none; }
+  #thumbh { position: absolute; bottom: 0; height: 6px; border-radius: 3px; background: #55606d;
+    opacity: .85; pointer-events: auto; cursor: grab; }
   #empty { position: absolute; inset: 0; display: none; flex-direction: column; gap: 12px;
     align-items: center; justify-content: center; align-items: center; justify-content: center;
     text-align: center; color: var(--dim); padding: 24px; }
@@ -91,6 +96,7 @@
 <div id="stage">
   <canvas id="c" width="1" height="1"></canvas>
   <div id="sbar"><div id="thumb"></div></div>
+  <div id="sbarh"><div id="thumbh"></div></div>
   <div id="empty"><div id="empty-text">перехват не включён: вкладкой управляет агент</div>
     <button id="take" class="send">Взять управление</button></div>
 </div>
@@ -183,6 +189,13 @@
     }
   }
 
+  // Tabs that do not fit are scrolled by the wheel, like the strip of a real browser.
+  tabsBar.addEventListener("wheel", function (e) {
+    if (tabsBar.scrollWidth <= tabsBar.clientWidth) return;
+    tabsBar.scrollLeft += (e.deltaX || e.deltaY);
+    e.preventDefault();
+  }, { passive: false });
+
   // Moving through history is the address bar's business: a mouse with side buttons sends them
   // nowhere in a picture, so the window has its own arrows and a reload (08.12.2026).
   function navAction(action) {
@@ -229,16 +242,72 @@
   var sbar = document.getElementById("sbar");
   var thumb = document.getElementById("thumb");
 
+  var sbarh = document.getElementById("sbarh");
+  var thumbh = document.getElementById("thumbh");
+  // What the last frame said about the page: the thumbs are dragged in these units.
+  var bar = { sx: 0, sy: 0, sw: 0, sh: 0, vw: 0, vh: 0, thumbW: 0, thumbH: 0 };
+
   function drawScrollbar(f) {
     var sh = Number(f.sh || 0), sy = Number(f.sy || 0), vh = Number(f.vh || 0);
-    var stageH = stage.clientHeight || 1;
-    if (!sh || !vh || sh <= vh + 2) { sbar.style.display = "none"; return; }
-    sbar.style.display = "block";
-    var h = Math.max(24, Math.round(stageH * vh / sh));
-    var top = Math.round((stageH - h) * (sy / (sh - vh)));
-    thumb.style.height = h + "px";
-    thumb.style.top = top + "px";
+    var sw = Number(f.sw || 0), sx = Number(f.sx || 0), vw = Number(f.vw || 0);
+    var stageH = stage.clientHeight || 1, stageW = stage.clientWidth || 1;
+    bar.sx = sx; bar.sy = sy; bar.sw = sw; bar.sh = sh; bar.vw = vw; bar.vh = vh;
+
+    if (!sh || !vh || sh <= vh + 2) {
+      sbar.style.display = "none";
+    } else {
+      sbar.style.display = "block";
+      var h = Math.max(24, Math.round(stageH * vh / sh));
+      thumb.style.height = h + "px";
+      thumb.style.top = Math.round((stageH - h) * (sy / (sh - vh))) + "px";
+      bar.thumbH = h;
+    }
+
+    // A page wider than the window is scrolled sideways, and it needs its own bar (08.12.2026).
+    if (!sw || !vw || sw <= vw + 2) {
+      sbarh.style.display = "none";
+    } else {
+      sbarh.style.display = "block";
+      var w = Math.max(28, Math.round(stageW * vw / sw));
+      thumbh.style.width = w + "px";
+      thumbh.style.left = Math.round((stageW - w) * (sx / (sw - vw))) + "px";
+      bar.thumbW = w;
+    }
   }
+
+  // Dragging a thumb scrolls the page: a picture has no scrollbars of its own.
+  function dragBar(el, axis) {
+    el.addEventListener("pointerdown", function (e) {
+      if (!live) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var start = axis === "x" ? e.clientX : e.clientY;
+      var cx = Math.round(vw / 2), cy = Math.round(vh / 2);
+      var move = function (ev) {
+        var pos = axis === "x" ? ev.clientX : ev.clientY;
+        var d = pos - start;
+        start = pos;
+        if (!d) return;
+        if (axis === "x") {
+          var spanX = (stage.clientWidth || 1) - bar.thumbW;
+          var ratioX = spanX > 0 ? (bar.sw - bar.vw) / spanX : 0;
+          if (ratioX) sendWheel(cx, cy, d * ratioX, 0);
+          return;
+        }
+        var spanY = (stage.clientHeight || 1) - bar.thumbH;
+        var ratioY = spanY > 0 ? (bar.sh - bar.vh) / spanY : 0;
+        if (ratioY) sendWheel(cx, cy, 0, d * ratioY);
+      };
+      var up = function () {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+  }
+  dragBar(thumb, "y");
+  dragBar(thumbh, "x");
 
   // A picture is decoded off the main thread: decoding a frame on the main thread
   // is what made the whole window — the chat, the other tabs, everything — slow
@@ -626,7 +695,9 @@
     var inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     var p = inside ? toPage(e) : { x: vw / 2, y: vh / 2 };
     if (!p || !p.x) p = { x: vw / 2, y: vh / 2 };
-    sendWheel(p.x, p.y, e.deltaX, e.deltaY);
+    var dx = e.deltaX, dy = e.deltaY;
+    if (!dx && e.shiftKey) { dx = dy; dy = 0; }
+    sendWheel(p.x, p.y, dx, dy);
   }, { passive: false });
 
   function sendText(text) {

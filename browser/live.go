@@ -536,10 +536,7 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 	// (07.12.2026).
 	sum := crc32.ChecksumIEEE(shot)
 	have, _ := strconv.ParseUint(r.URL.Query().Get("have"), 10, 32)
-	var scroll []float64
-	if err := tab.Evaluate("[window.scrollY || 0, document.documentElement.scrollHeight || 0]", &scroll); err != nil || len(scroll) != 2 {
-		scroll = []float64{0, 0}
-	}
+	scroll := pageScroll(tab)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	out := map[string]any{
@@ -548,8 +545,10 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 		"url": tab.CachedURL(),
 		"w":   vw,
 		"h":   vh,
-		"sy":  scroll[0],
-		"sh":  scroll[1],
+		"sy":  scroll[1],
+		"sh":  scroll[3],
+		"sx":  scroll[0],
+		"sw":  scroll[2],
 	}
 	// The client says which picture it already has. Remembering that on the
 	// server was a mistake: a window that failed to draw the picture it was sent
@@ -820,6 +819,18 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// pageScroll is where the page is scrolled to and how big it is: scrollX, scrollY, scrollWidth,
+// scrollHeight. Both directions are needed - a wide page is scrolled sideways, and the window draws
+// both bars (08.12.2026).
+func pageScroll(t *Tab) []float64 {
+	var v []float64
+	err := t.Evaluate("[window.scrollX || 0, window.scrollY || 0, document.documentElement.scrollWidth || 0, document.documentElement.scrollHeight || 0]", &v)
+	if err != nil || len(v) != 4 {
+		return []float64{0, 0, 0, 0}
+	}
+	return v
+}
+
 // framePayload is one frame as the window receives it: the picture, the size it
 // was measured at, the address and where the page is scrolled to.
 func (ms *ModuleServer) framePayload(tab *Tab, shot []byte) ([]byte, bool) {
@@ -827,17 +838,16 @@ func (ms *ModuleServer) framePayload(tab *Tab, shot []byte) ([]byte, bool) {
 	// The position of the page goes with the picture: the window draws the site's
 	// scrollbar, and a stream without it looked like a screenshot with no
 	// scrolling at all.
-	var scroll []float64
-	if err := tab.Evaluate("[window.scrollY || 0, document.documentElement.scrollHeight || 0]", &scroll); err != nil || len(scroll) != 2 {
-		scroll = []float64{0, 0}
-	}
+	scroll := pageScroll(tab)
 	payload, err := json.Marshal(map[string]any{
 		"jpeg": base64.StdEncoding.EncodeToString(shot),
 		"vw":   vw,
 		"vh":   vh,
 		"url":  tab.CachedURL(),
-		"sy":   scroll[0],
-		"sh":   scroll[1],
+		"sy":   scroll[1],
+		"sh":   scroll[3],
+		"sx":   scroll[0],
+		"sw":   scroll[2],
 	})
 	if err != nil {
 		return nil, false
