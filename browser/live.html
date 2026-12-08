@@ -46,7 +46,8 @@
      no content can ever make the page taller than the window and scroll the tabs and the footer
      away (07.12.2026). */
   #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; display: block; }
-  canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+  canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    max-width: 100%; max-height: 100%; width: auto; height: auto;
     touch-action: none; outline: none; background: #fff; image-rendering: auto; }
   /* The scrollbar of the site, drawn from its own scroll position: the picture is the page, and a
      page without a scrollbar reads as a screenshot (07.12.2026). */
@@ -230,11 +231,13 @@
     var w = Math.round(stage.clientWidth), h = Math.round(stage.clientHeight);
     if (w < 320 || h < 320) return;
     if (Math.abs(w - vw) < 6 && Math.abs(h - vh) < 6) return;
-    api("api/viewport", { w: w, h: h, dpr: window.devicePixelRatio || 1 }).catch(function () {});
+    api("api/viewport", { w: w, h: h, dpr: window.devicePixelRatio || 1 }).then(function () {
+      if (!streamWorks) sendFrame();
+    }).catch(function () {});
   }
   window.addEventListener("resize", function () {
     clearTimeout(measuring);
-    measuring = setTimeout(measure, 250);
+    measuring = setTimeout(measure, 120);
   });
   window.addEventListener("orientationchange", function () { setTimeout(measure, 400); });
 

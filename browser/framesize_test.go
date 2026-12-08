@@ -72,7 +72,8 @@ func TestFrameFollowsTheWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		time.Sleep(300 * time.Millisecond)
+		// No sleep: a resize has to be in the picture at once, not after the stream loop notices
+		// (08.12.2026).
 		fresp, err := http.Get(base + "/api/frame?q=50&t=" + token + "&have=0")
 		if err != nil {
 			t.Fatal(err)

@@ -902,6 +902,21 @@ func (ms *ModuleServer) startScreencast(tab *Tab) *frameSink {
 	return ms.sink
 }
 
+// pushFrame captures one picture now and hands it to the stream: a resize must not wait for the
+// next repaint of the page.
+func (ms *ModuleServer) pushFrame(tab *Tab) {
+	ms.castMu.Lock()
+	sink := ms.sink
+	ms.castMu.Unlock()
+	if sink == nil || tab == nil {
+		return
+	}
+	shot, err := tab.FrameJPEG(62, ms.frameWidth(), ms.pixelRatio())
+	if err == nil && len(shot) > 0 {
+		sink.put(shot)
+	}
+}
+
 // restartScreencast draws the frames at a new width.
 func (ms *ModuleServer) restartScreencast(tab *Tab) {
 	ms.castMu.Lock()
@@ -993,6 +1008,13 @@ func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
 		ms.wantDPR = in.DPR
 	}
 	ms.vpMu.Unlock()
+	// A resized window waits for nothing: the page takes the new size here, and a fresh picture is
+	// pushed into the stream at once. Waiting for the stream loop to notice left the picture
+	// stretched and stale for seconds (08.12.2026).
+	if tab, _, ok := ms.current(); ok && tab != nil {
+		ms.applyViewport(tab)
+		ms.pushFrame(tab)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
