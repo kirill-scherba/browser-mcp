@@ -225,13 +225,15 @@ type ModuleServer struct {
 	// The screen measures itself and asks the page to be that size, so the
 	// phone shows the site reflowed as on a phone, not a desktop window shrunk
 	// to a thumbnail.
-	vpMu     sync.Mutex
-	wantW    int
-	wantH    int
-	appliedW int
-	appliedH int
-	vw, vh   int
-	vpAt     time.Time
+	vpMu       sync.Mutex
+	wantW      int
+	wantH      int
+	wantDPR    float64
+	appliedW   int
+	appliedH   int
+	appliedDPR float64
+	vw, vh     int
+	vpAt       time.Time
 
 	// Chrome's screencast is the picture source of the stream: it draws a frame
 	// only when the page repainted, so nothing is captured or encoded while the
@@ -276,7 +278,7 @@ func (ms *ModuleServer) url() string { return "http://" + ms.addr + "/ui" }
 // ClearViewport restores the desktop size after a handover.
 func (ms *ModuleServer) ClearViewport() {
 	ms.vpMu.Lock()
-	ms.appliedW, ms.appliedH = 0, 0
+	ms.appliedW, ms.appliedH, ms.appliedDPR = 0, 0, 0
 	ms.wantW, ms.wantH = 0, 0
 	ms.vw, ms.vh = 0, 0
 	ms.vpMu.Unlock()
@@ -523,7 +525,7 @@ func (ms *ModuleServer) frame(w http.ResponseWriter, r *http.Request) {
 			quality = int64(n)
 		}
 	}
-	shot, err := tab.FrameJPEG(quality)
+	shot, err := tab.FrameJPEG(quality, ms.frameWidth(), ms.pixelRatio())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -744,6 +746,7 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	sink := ms.startScreencast(tab)
+	castWidth := ms.frameWidth()
 	if sink == nil {
 		// Chrome's screencast is not available: the screen falls back to taking
 		// pictures at a pace, which is the old way and still works.
@@ -769,6 +772,14 @@ func (ms *ModuleServer) handleStream(w http.ResponseWriter, r *http.Request) {
 			if next := ms.startScreencast(tab); next != nil {
 				sink = next
 			}
+			castWidth = ms.frameWidth()
+			lastAt = time.Now()
+			continue
+		}
+		// The window was resized or moved to another display: the picture follows it.
+		if w := ms.frameWidth(); w != castWidth {
+			castWidth = w
+			ms.restartScreencast(tab)
 			lastAt = time.Now()
 			continue
 		}
@@ -842,7 +853,7 @@ func (ms *ModuleServer) pollFrames(tab *Tab, sink *frameSink) {
 	quiet := 0
 	for ms.watchers.Load() > 0 {
 		time.Sleep(interval)
-		shot, err := tab.FrameJPEG(45)
+		shot, err := tab.FrameJPEG(45, ms.frameWidth(), ms.pixelRatio())
 		if err != nil {
 			continue
 		}
@@ -872,13 +883,28 @@ func (ms *ModuleServer) startScreencast(tab *Tab) *frameSink {
 	if ms.castTab != nil {
 		ms.castTab.stopScreencast()
 	}
-	if err := tab.startScreencast(ms.sink); err != nil {
+	if err := tab.startScreencast(ms.sink, ms.frameWidth()); err != nil {
 		log.Printf("screen: screencast is not available (%v), falling back to captures", err)
 		ms.castTab = nil
 		return nil
 	}
 	ms.castTab = tab
 	return ms.sink
+}
+
+// restartScreencast draws the frames at a new width.
+func (ms *ModuleServer) restartScreencast(tab *Tab) {
+	ms.castMu.Lock()
+	defer ms.castMu.Unlock()
+	if ms.castTab != nil {
+		ms.castTab.stopScreencast()
+		ms.castTab = nil
+	}
+	if err := tab.startScreencast(ms.sink, ms.frameWidth()); err != nil {
+		log.Printf("screen: screencast is not available (%v), falling back to captures", err)
+		return
+	}
+	ms.castTab = tab
 }
 
 // stopScreencast stops the frames of the watched tab.
@@ -939,8 +965,9 @@ func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		W int `json:"w"`
-		H int `json:"h"`
+		W   int     `json:"w"`
+		H   int     `json:"h"`
+		DPR float64 `json:"dpr"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -952,6 +979,9 @@ func (ms *ModuleServer) handleViewport(w http.ResponseWriter, r *http.Request) {
 	}
 	ms.vpMu.Lock()
 	ms.wantW, ms.wantH = in.W, in.H
+	if in.DPR >= 1 && in.DPR <= 3 {
+		ms.wantDPR = in.DPR
+	}
 	ms.vpMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -962,17 +992,20 @@ func (ms *ModuleServer) applyViewport(t *Tab) {
 		return
 	}
 	ms.vpMu.Lock()
-	w, h := ms.wantW, ms.wantH
-	done := w == ms.appliedW && h == ms.appliedH
+	w, h, dpr := ms.wantW, ms.wantH, ms.wantDPR
+	if dpr < 1 {
+		dpr = 1
+	}
+	done := w == ms.appliedW && h == ms.appliedH && dpr == ms.appliedDPR
 	ms.vpMu.Unlock()
 	if w <= 0 || h <= 0 || done {
 		return
 	}
-	if err := t.SetViewport(w, h); err != nil {
+	if err := t.SetViewport(w, h, dpr); err != nil {
 		return
 	}
 	ms.vpMu.Lock()
-	ms.appliedW, ms.appliedH = w, h
+	ms.appliedW, ms.appliedH, ms.appliedDPR = w, h, dpr
 	ms.vw, ms.vh = w, h
 	ms.vpAt = time.Now()
 	ms.vpMu.Unlock()
@@ -1033,7 +1066,7 @@ func (ms *ModuleServer) handleTabs(w http.ResponseWriter, r *http.Request) {
 	// A new tab starts with the desktop viewport and may be throttled: the next
 	// frame fixes both.
 	ms.vpMu.Lock()
-	ms.appliedW, ms.appliedH = 0, 0
+	ms.appliedW, ms.appliedH, ms.appliedDPR = 0, 0, 0
 	ms.vpMu.Unlock()
 	if t := ms.b.Current(); t != nil {
 		_ = t.wake()
@@ -1122,9 +1155,18 @@ func (t *Tab) wake() error {
 
 // SetViewport makes the page the size of the screen: the site reflows as on a
 // phone instead of being shrunk into a thumbnail.
-func (t *Tab) SetViewport(width, height int) error {
+// SetViewport makes the page the size of the window, and renders it at the window's pixel ratio:
+// text on a 2x display is sharp only if the page is drawn at 2x, not scaled up afterwards
+// (08.12.2026).
+func (t *Tab) SetViewport(width, height int, dpr float64) error {
+	if dpr < 1 {
+		dpr = 1
+	}
+	if dpr > 2.5 {
+		dpr = 2.5
+	}
 	return t.run(func(ctx context.Context) error {
-		return emulation.SetDeviceMetricsOverride(int64(width), int64(height), 1, false).Do(ctx)
+		return emulation.SetDeviceMetricsOverride(int64(width), int64(height), dpr, false).Do(ctx)
 	}, 20*time.Second)
 }
 
@@ -1135,19 +1177,57 @@ func (t *Tab) ClearViewport() error {
 	}, 20*time.Second)
 }
 
-// frameMaxWidth is how wide a frame may be. The page is drawn at this width and
-// the window scales it to its own size, so the number is a trade between sharp
-// text and the work of decoding a picture. It was 640 while every frame was
-// captured and encoded on a clock; now Chrome sends a frame only when the page
-// changed, and a bigger picture costs nothing on a still screen. The width is the
-// owner's balance of sharp text and a light frame: 720, then 840 (07.12.2026).
-// The page keeps its own size: coordinates are unaffected.
-const frameMaxWidth = 840
+// A frame is as wide as the window that shows it, in the window's own pixels: a screen measured at
+// 1100 CSS pixels on a display with ratio 2 wants 1600 pixels of picture, not 840. The bounds keep a
+// silly size from turning into a page of traffic (08.12.2026).
+const (
+	frameMinWidth     = 480
+	frameMaxWidth     = 1600
+	frameDefaultWidth = 840
+)
+
+// pixelRatio is the ratio of the window that is watching, at least one.
+func (ms *ModuleServer) pixelRatio() float64 {
+	ms.vpMu.Lock()
+	dpr := ms.wantDPR
+	ms.vpMu.Unlock()
+	if dpr < 1 {
+		dpr = 1
+	}
+	if dpr > 2.5 {
+		dpr = 2.5
+	}
+	return dpr
+}
+
+// frameWidth is the width of one frame for the window that is watching.
+func (ms *ModuleServer) frameWidth() int {
+	ms.vpMu.Lock()
+	w, dpr := ms.wantW, ms.wantDPR
+	ms.vpMu.Unlock()
+	if w <= 0 {
+		return frameDefaultWidth
+	}
+	if dpr < 1 {
+		dpr = 1
+	}
+	if dpr > 2.5 {
+		dpr = 2.5
+	}
+	n := int(float64(w)*dpr + 0.5)
+	if n < frameMinWidth {
+		n = frameMinWidth
+	}
+	if n > frameMaxWidth {
+		n = frameMaxWidth
+	}
+	return n
+}
 
 // FrameJPEG captures the viewport as a JPEG. A screenshot per frame is cheaper
 // to reason about than a screencast: no session, no acknowledgement, no stale
 // last frame, and it goes through any proxy that can pass a JSON response.
-func (t *Tab) FrameJPEG(quality int64) ([]byte, error) {
+func (t *Tab) FrameJPEG(quality int64, maxWidth int, dpr float64) ([]byte, error) {
 	var buf []byte
 	err := t.run(func(ctx context.Context) error {
 		_, _, _, vp, _, _, err := page.GetLayoutMetrics().Do(ctx)
@@ -1161,9 +1241,20 @@ func (t *Tab) FrameJPEG(quality int64) ([]byte, error) {
 		if err := t.Evaluate("[window.scrollX || 0, window.scrollY || 0]", &scroll); err != nil || len(scroll) != 2 {
 			scroll = []float64{0, 0}
 		}
-		scale := 1.0
-		if vp.ClientWidth > frameMaxWidth {
-			scale = float64(frameMaxWidth) / float64(vp.ClientWidth)
+		if maxWidth <= 0 {
+			maxWidth = frameDefaultWidth
+		}
+		// The clip is given in CSS pixels, and the device ratio multiplies the result: the scale
+		// has to undo that ratio to land exactly on the width the window asked for (08.12.2026).
+		if dpr < 1 {
+			dpr = 1
+		}
+		scale := float64(maxWidth) / (float64(vp.ClientWidth) * dpr)
+		if scale < 0.2 {
+			scale = 0.2
+		}
+		if scale > 4 {
+			scale = 4
 		}
 		shot, err := page.CaptureScreenshot().
 			WithFormat(page.CaptureScreenshotFormatJpeg).

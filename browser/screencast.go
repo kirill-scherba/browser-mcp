@@ -109,7 +109,7 @@ func (f *frameSink) next(after time.Time, timeout time.Duration) ([]byte, time.T
 
 // startScreencast asks Chrome to draw frames for this tab into sink. It is a
 // no-op when the tab is already being watched.
-func (t *Tab) startScreencast(sink *frameSink) error {
+func (t *Tab) startScreencast(sink *frameSink, maxWidth int) error {
 	t.castMu.Lock()
 	defer t.castMu.Unlock()
 	if t.castOn {
@@ -134,7 +134,7 @@ func (t *Tab) startScreencast(sink *frameSink) error {
 		return page.StartScreencast().
 			WithFormat(page.ScreencastFormatJpeg).
 			WithQuality(62).
-			WithMaxWidth(frameMaxWidth).
+			WithMaxWidth(int64(maxWidth)).
 			WithEveryNthFrame(1).
 			Do(ctx)
 	}, 10*time.Second)

@@ -217,7 +217,7 @@
     var w = Math.round(stage.clientWidth), h = Math.round(stage.clientHeight);
     if (w < 320 || h < 320) return;
     if (Math.abs(w - vw) < 6 && Math.abs(h - vh) < 6) return;
-    api("api/viewport", { w: w, h: h }).catch(function () {});
+    api("api/viewport", { w: w, h: h, dpr: window.devicePixelRatio || 1 }).catch(function () {});
   }
   window.addEventListener("resize", function () {
     clearTimeout(measuring);
