@@ -30,6 +30,7 @@
   #dot { width: 9px; height: 9px; border-radius: 50%; background: #e0b341; flex: none; }
   #dot.off { background: #6b7280; }
   #fps { color: var(--dim); font-size: 11px; flex: none; min-width: 42px; text-align: right; }
+  button.nav { padding: 4px 8px; font-size: 15px; line-height: 1; flex: none; }
   #ver { color: #55606d; font-size: 11px; flex: none; }
   #url { flex: 1; min-width: 0; background: #1b1f25; color: var(--txt); border: 1px solid var(--line);
     border-radius: 8px; padding: 7px 9px; font: inherit; font-size: 13px; }
@@ -77,6 +78,9 @@
 
 <div id="addr">
   <span id="dot" class="off"></span>
+  <button class="nav" id="back" title="назад">‹</button>
+  <button class="nav" id="fwd" title="вперёд">›</button>
+  <button class="nav" id="reload" title="перезагрузить">⟳</button>
   <span id="fps" title="кадров в секунду">–</span>
   <input id="url" type="text" inputmode="url" autocapitalize="off" autocorrect="off"
     spellcheck="false" placeholder="адрес и Enter">
@@ -178,6 +182,24 @@
       fpsLabel.textContent = "–";
     }
   }
+
+  // Moving through history is the address bar's business: a mouse with side buttons sends them
+  // nowhere in a picture, so the window has its own arrows and a reload (08.12.2026).
+  function navAction(action) {
+    return api("api/navigate", { action: action }).catch(function () {});
+  }
+  document.getElementById("back").addEventListener("click", function () { navAction("back"); });
+  document.getElementById("fwd").addEventListener("click", function () { navAction("forward"); });
+  document.getElementById("reload").addEventListener("click", function () { navAction("reload"); });
+  // The side buttons of a mouse are buttons 3 and 4.
+  window.addEventListener("mouseup", function (e) {
+    if (e.button === 3) { e.preventDefault(); navAction("back"); }
+    if (e.button === 4) { e.preventDefault(); navAction("forward"); }
+  });
+  window.addEventListener("auxclick", function (e) {
+    if (e.button === 3) { e.preventDefault(); navAction("back"); }
+    if (e.button === 4) { e.preventDefault(); navAction("forward"); }
+  });
 
   // Taking the screen needs nobody's permission but the person at the screen: the window asks the
   // module for the tab, and the agent is stopped until it is given back (07.12.2026).

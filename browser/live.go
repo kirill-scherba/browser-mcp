@@ -1052,7 +1052,8 @@ func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Action string `json:"action"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1061,6 +1062,34 @@ func (ms *ModuleServer) handleNavigate(w http.ResponseWriter, r *http.Request) {
 	tab, _, _ := ms.current()
 	if tab == nil {
 		http.Error(w, "no handover", http.StatusConflict)
+		return
+	}
+	// History and reload: the window has arrows of its own, because a mouse with side buttons
+	// sends them nowhere in a picture (08.12.2026).
+	switch in.Action {
+	case "back":
+		_, err := tab.Back()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case "forward":
+		_, err := tab.Forward()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case "reload":
+		_, err := tab.Reload()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	url := strings.TrimSpace(in.URL)
